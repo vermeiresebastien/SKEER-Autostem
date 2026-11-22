@@ -158,7 +158,13 @@ Automated input is stopped, and the batch paused, whenever:
   track's clicks instead of killing the track in flight,
 - the foreground window is neither Live nor Skeer autoSTEM, the run is about to click, and the
   focus cannot be reclaimed,
-- the Live process exits,
+- the Live process exits — and *when* it exited is now part of the sentence. `LiveDeaths`
+  classifies the exit by the stage that noticed it (`Startup`, `SetLoad`, `Rendering`) and by
+  what Windows left behind: a `*.dmp` for that pid, newer than that launch, in
+  `%LOCALAPPDATA%\CrashDumps` is a fault, and its absence beside exit code 0 is Live quitting
+  on its own. The three read as three different instructions to a person, and conflating them
+  cost a whole session: the 2026-11-21 crash that took the desktop down looked, in the run log,
+  exactly like a Live that had closed politely.
 - a dialog appears that is not one of the expected ones.
 
 The desktop test reads the name of the input desktop rather than trusting a single call
@@ -195,7 +201,11 @@ dialog — the pair is separated because one of them destroys work and the other
 button is then answered by key, by a raised real click, and finally by Escape, in that order — the
 startup prompt being the one place the ladder stops at the click, because an untitled modal that
 will not come forward must not be clicked blind. A
-prompt that survives all three pauses the batch and saves a diagnostic screenshot. Three rules here
+prompt that survives all three pauses the batch and tries to save a diagnostic screenshot — and
+*says* whether it got one. `ScreenCapture.TrySaveVerified` reads the file back and checks the PNG
+signature and a non-trivial length before the log is allowed to name a path; what fails is deleted
+and the line records the byte count it left behind instead, because a witness nobody can open gets
+cited as though it could be read. Three rules here
 come from runs that failed:
 
 - **Never substring matching.** "No" is inside "Monitor".
@@ -223,6 +233,22 @@ working set a previous run killed, so "No" is the correct answer and
 therefore leaves a prompt for the next one, which is why this path exists at all — and why the
 takeover sends `WM_CLOSE` and waits before it reaches for a kill: a Live that quits on its own
 clears its own crash flag, and the prompt stops being manufactured.
+
+Which window the run then builds on is `LiveWindowChoice.Pick`, and it answers by **ownership**, not
+by appearance: the working set is the window whose title carries this run's marker (`autoSTEM`, the
+same test `LiveSessionClassifier` already owned — the chooser calls it, it does not restate it). Four
+answers, each written to the log: `Chosen`, `WorkingSetNotShownYet` (a set still loading has no marker
+in its title yet, so the old longest-title rule still starts the run, but the line says it is a
+fallback), `AmbiguousUntitled` (Live offered only untitled sets, which is not a session this run asked
+for, so nothing is handed back and the startup timeout's sentence names the window it refused), and
+`StillStarting`. A run that had come back from a crash owning both an untitled set and its working set
+used to pick between them by title length and say nothing about it; the click then landed in a Live
+that had no clip in it, and the next stage blamed the clip.
+
+The handle is not carried through the batch either. `ResolveLiveWindow` re-reads Live's window list at
+the top of every clip-selection attempt and in every retry of the Create-menu command, and logs
+`Live's window changed: #old -> #new` when the answer differs. One `EnumWindows` is cheap; a click sent
+at a window that Live has already replaced is the thing that used to arrive back as "Live refused".
 
 A foreign foreground window does not abort on first sight; the runner reclaims focus up to
 five times before pausing (a Display Dimmer wake used to kill a run outright).
@@ -323,6 +349,37 @@ height. The `y=39..62` and the clickable point `(92,50)` those numbers were read
 row in a screenshot rendered 1.333x larger than the display it measured, and a fraction derived
 from them aims at the transport row underneath. Screenshot pixels are not screen pixels.
 
+The clip point had the same disease and a worse symptom, because there the invented number was not
+stale but never measured at all: `ClipXFraction`/`ClipYFraction` were field initialisers (`0.35`,
+`0.62`) that no person had chosen, and three clicks at `0.62` on this desk selected nothing. The
+fallback order is now fixed and it is short (**`ClipPoint.Decide`**):
+
+1. the rectangle Live reported for that clip's own slot, matched by its exact slot label;
+2. otherwise the fractions **only if they are literally present in `ui-profile.json`** — `JsonStore`
+   omits nulls, so a key in the file is evidence that somebody typed it, which is the difference
+   between an override and a guess;
+3. otherwise the run refuses and prints the cause line, because a click at a point the run cannot
+   justify is how a healthy desktop gets diagnosed as a missing clip.
+
+The slot match stayed exact-only on purpose. A candidate picked by substring, or the nearest clip
+slot of any name, is a box Live did name but not for this source, and clicking it selects *that*
+clip — Live then separates the wrong audio, which is worse than the refused click this fallback was
+written to escape.
+
+And when the point is justifiable but covered, the covering window decides what happens
+(**`SelfOcclusion`**). `GuardedInput` refuses a click whose point belongs to something else, and on
+2026-11-21 that something was Skeer autoSTEM's own window standing over Live's session area: the
+guard was right, the job died reporting Live's refusal. If the window on top is ours — proved by its
+process id, seconded by its title — the run moves it by the smallest straight slide that uncovers the
+point (`SetWindowPos` with `SWP_NOACTIVATE | SWP_NOZORDER`, so neither the foreground nor the z-order
+is what changed), clicks once more through the same guard, and puts the window back in a `finally`
+with the rectangle it recorded *before* touching it. Both outcomes are logged: `moved the Skeer
+autoSTEM window off Live's click target (restored after the stage)`, or `move did not clear the
+point; still refusing`. Another application's window is never shoved aside, and
+`MoveOurWindowForClicks` in `ui-profile.json` turns the whole behaviour off — which is what a
+supervised leg wants, since it is the one case where a person is watching and would rather move the
+window himself.
+
 ### What the screen is for
 
 A batch cannot be driven without the screen **for its mouse**, and that was measured twice on this
@@ -415,10 +472,18 @@ instances cannot fight over the same Live session.
 ## Tunables
 
 Menu/clip geometry and timings live in `%LOCALAPPDATA%\SkeerAutoSTEM\ui-profile.json`
-(`LiveUiProfile`): window-relative fractions — measured against `GetWindowRect`, caption and
-borders included, not the client area — timeouts, the file-stability window and whether to
-capture diagnostic screenshots. They can be adjusted without recompiling if a
-Live layout differs.
+(`LiveUiProfile`; `STEMFORGE_DATA_ROOT` redirects the root, and the path a refusal message prints is
+computed from it rather than remembered). The geometry keys are window-relative fractions measured
+against `GetWindowRect`, caption and borders included, not the client area: `CreateMenuXFraction`
+and `MenuBarYFraction` always carry a value, whereas **`ClipXFraction` and `ClipYFraction` are absent
+in a shipped file** — they are nullable and `JsonStore` omits nulls, so finding either key means a
+person wrote it, which is exactly what makes it an override rather than a guess. The `0.35,0.62` that
+used to be the default retired with that change. `MoveOurWindowForClicks` (default `true`) allows the
+batch to slide its own window off a click point it is covering, and `CaptureDiagnosticScreenshots`
+(default `true`) whether it tries to photograph a failure at all. Then the timeouts —
+`LiveStartupTimeoutSeconds`, `SetLoadTimeoutSeconds`, `DialogTimeoutSeconds`, `SettleTimeoutSeconds`
+for Live's own background work — and `FileStabilitySeconds`. They can be adjusted without recompiling
+if a Live layout differs.
 
 ---
 

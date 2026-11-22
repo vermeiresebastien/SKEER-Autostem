@@ -124,8 +124,13 @@ finished end to end ran on **12.3.2**, and where a claim is build-specific it sa
 6. **Safe-stop behaviour works.** When a step could not be verified, autostem stopped and
    paused the batch with a specific reason (`LiveLostFocus` while stealing the foreground
    from a background process; `LiveErrorDialog` when the menu item could not be confirmed),
-   rather than sending input blindly. Each failure produced a diagnostic screenshot and a
-   run-log entry.
+   rather than sending input blindly. Each failure produced a run-log entry. The other half of
+   that sentence was not true: the 2026-11-21 re-analysis of a run log found a 1,845,285-byte
+   "diagnostic screenshot" that was **entirely zero bytes**, with no log line saying so, and the
+   file could not be opened by anything that cited it. A capture now reads back the PNG signature
+   before it is called a witness, deletes what is not a PNG, and the log names which of four
+   failures it hit (`RectUnavailable`, `CaptureThrew`, `SaveThrew`, `ContentUnverified`) — see
+   `ScreenCapture.TrySaveVerified` and the screenshot paragraph in `docs/LIVE-AUTOMATION.md`.
 7. **The toolbox screenshots show the app itself**: the released executable launches with
    the correct window, both first-launch defaults (All four stems, High Speed), the
    counters, the run-log path and the detected Live build.
@@ -165,6 +170,13 @@ than from an assumption:
   something a background process can assume while a person is using the machine. Waiting for
   Live to be idle is necessary and was not sufficient; the `IsEnabled` gate is what turns this
   from a fake success into a named failure (`ClipNotSelected`).
+  A run on 2026-11-21 showed that a greyed entry can also be the *downstream* symptom rather
+  than the finding: that run's clip click was aimed at a point nothing justified — the fallback
+  fraction `0.35,0.62` that earlier code had invented, which on that desktop lay underneath
+  autostem's own window. A click that never reaches the clip leaves Live with no selection, so
+  `disabled` was Live reporting the truth about a run that had already missed. `ClipPoint`
+  refuses a point it cannot justify and `SelfOcclusion` moves our window off the target before
+  retrying, both documented in `docs/LIVE-AUTOMATION.md`.
 - **The machine is shared with live automation of its own.** A third-party control surface
   (`LK_Bridge`) logs `name '_clip_signature' is not defined` roughly every 15 s (1,184 times
   today) and can move Live's focus and selection underneath a run. That is not autostem's bug,
@@ -219,7 +231,16 @@ press Run, and accept the run-conditions prompt.
 
 ## 5. Automated test coverage
 
-`dotnet test tests/StemForge.Tests/StemForge.Tests.csproj` → **364 tests, 364 passed, 0 failed**
+`dotnet test tests/StemForge.Tests/StemForge.Tests.csproj` → **457 tests, 457 passed, 0 failed**
+(2026-11-22, 21 s). Ninety of those sit in eight files the tree did not have when the run below was
+measured: 17 `LiveDeathsTests`, 14 each in `ClipPointDerivationTests`, `LiveWindowChoiceTests` and
+`SelfOcclusionTests`, 11 `ClipSlotLookupTests`, 8 `DiagnosticCaptureTests`, and 6 each in
+`LogClockTests` and `InputAuditTests` — each counted from discovery output, not by subtracting one
+total from another. A count in this file is a labelled run, not a property of the code: re-measure it
+rather than quote it. Those eight files were committed with the code they test in `d54c546`, so this
+section describes `HEAD` again.
+
+The run before that: **364 tests, 364 passed, 0 failed**
 (2026-11-18. The qualification below this line used to read "most of these tests are still
 uncommitted, so the number describes the tree in front of us and not `HEAD`" — that is no longer
 true: the tests landed with the code they test, so this describes `HEAD`. It was measured twice,
@@ -259,6 +280,10 @@ Nothing in this section is evidence about Live.
 | Screen yield | the window that held the screen before the run gets it back, and nothing else is touched: a window the user minimised stays minimised, one they have taken stays taken, one that has closed is not activated, and Live holding the screen itself means there is nothing to hand back |
 | Create menu | an attempt that claims success but opens nothing is followed by the next one; a menu that opened and closed is opened again rather than pressed in the dark; a greyed-out entry is reported as refused and never pressed; every strategy gets its chance before the command is called absent; the coordinate fallback aims at the measured menu row, in the rectangle's own coordinates, so moving the window moves the click |
 | Clip slot | Live's slot labels are accepted in the shapes it really writes (`1A`-style, whitespace, case) and the browser's own naming is rejected — the substring search that made the first miss still matches the browser, so the fix cannot regress into it |
+| Window choice | which window on Live's desktop a run may drive (`Live/LiveWindowChoice.cs`): a set named after this run beats a longer foreign title; Live owning only `Untitled …` sets comes back as a stated refusal with no window at all; every window not taken is named in the explanation with its handle; blank titles are "not titled yet", never a chance to guess; an untitled window seen when the run did not launch Live is a fallback, not an orphan; and the same windows enumerated in reverse decide the same way |
+| Clip point | where a clip click is allowed to land (`ClipPoint.Decide`): a rectangle Live reported for that clip's own slot wins over any fraction, a fraction counts only when **both** coordinates were written into `ui-profile.json`, and with neither the answer is **no click** rather than the `0.35,0.62` the old code invented. The refusal names the missing key and the cause line from the same run. Backed by the JSON round-trip that proves a default-written profile carries no clip fractions at all — which is what makes "that key is in the file" and "a person chose it" the same statement — and an old profile that still holds the invented pair is honoured rather than second-guessed |
+| Self-occlusion | the plan for a click refused because the point is covered (`Live/Automation/SelfOcclusion.cs`): our window moves only when the covering window is titled like ours **and** reaches into Live's rectangle; a title match belonging to a different process is never moved; of the four edge slides the cheapest is chosen and it keeps the window's size; the rectangle in the plan is the value read back before the move, not the screen's memory of it; touching edges do not count as overlapping; and `MoveOurWindowForClicks = false` in the profile means the run refuses and says why rather than moving a window the operator can see |
+| Diagnostic capture | a screenshot is a witness only if it can be opened (`ScreenCapture.TrySaveVerified`, `ReadBackPng`, `DiagnosticCaptureTests`): the first eight bytes are read back and must be a PNG signature, a file that is not one is deleted rather than cited, and each way a capture fails comes back as its own named outcome with the exception's message — an all-zero 1,845,285-byte "diagnostic screenshot" from 2026-11-21 is the reason, and it also covers a missing file and a save path that is already a file |
 | Live install discovery | the dotless `_updated` staging copy is recognised on any share and excluded while a real install exists, even when the staging copy is **newer**; with only a staging copy, or two normal installs, the right one still wins |
 | Live support gate | the floor and the edition that carries the separator, asked before anything touches a Live session: the whole truth table with the reason token each refusal returns, the deliberate allowance for an edition this tool cannot name, the requirement sentence built from the constant so a stale copy of the floor shows up as a failure rather than a second answer, and the engine list quoting the floor instead of restating it |
 | Edition detection | the route an edition actually arrives by on this machine (Ableton writes ProductName `"Live"`; the install's own folder and file name is the only signal), the whole-word rule that stops "Satellite Sessions", "Standards Library" and "Introduction to Production" being read as Lite, Standard and Intro - which, now that an edition can be refused, would stop a working install from running - and that an install naming nothing is neither refused nor claimed: the gate accepts it and the label says "edition not detected". Path fixtures only; no Live was started to produce these rows |
@@ -386,16 +411,17 @@ Defects found and fixed during this pass:
 | --- | --- |
 | Standalone app, packaged and launched from its own executable | **Verified** |
 | First-launch defaults (All stems, High Speed), persistence, queue UI | **Verified** |
-| Queue, resume, verification, naming, publishing, safety logic | **Verified by 364 automated tests (§5), committed with the code** |
+| Queue, resume, verification, naming, publishing, safety logic | **Verified by 457 automated tests (§5)**, committed with the code in `d54c546` — the green run and the commit are the same tree, and the docs-only edits after it are §5's own bookkeeping |
 | Locating and identifying the installed Live build | **Verified against Live 12.3.5 Suite (2026-11-14) and 12.3.2 Suite (2026-11-15)** |
 | Working project generated and opened by Live, clip intact, no warnings | **Verified against Live 12.3.5 Suite (2026-11-14) and 12.3.2 Suite (2026-11-15)** |
 | The clip slot being found, the `Create` menu, **the Separate Stems dialog and its toggles** | **Verified against Live 12.3.5 Suite (2026-11-14) and 12.3.2 Suite (2026-11-15)** |
 | Live performing the separation and writing four WAVs, started by automation | **Verified** — 218 s, four 49.7 MB WAVs in a temp project |
-| Safe-stop on focus loss / unverifiable state | **Verified in practice** (it stopped and paused, with diagnostics) |
+| Safe-stop on focus loss / unverifiable state | **Verified in practice** — it stopped and paused with a named reason in the run log. The screenshots beside it are a separate claim and did not always hold: see §3 item 6 |
 | The runner *finding* those WAVs, the completion signal, and publishing them to the destination | **Verified** — run `run-20261115-191232`: `separation completed in 212.2s`, then `published 4 stem(s)` to the chosen folder, where four 51 740 796-byte WAVs and the manifest are on disk |
 | The screen is the user's again while Live renders | **Verified** — the same run logged `the render is left to itself; the screen is back with 'Qoder'` and still published four stems 212 s later, so the yield is not costing the job |
 | A startup modal answered without moving the mouse | **Outstanding** — that run answered it on the click rung. The posted-key rung is unit-tested (the message arrives at the window, and the process's own injection count says nothing was injected) and is tried first in code, but no real Live startup has been observed answering to it yet |
-| More than one track in a batch | **Outstanding** — the second track of that run failed `ClipNotSelected`, after warning three times that `the clip slot for 'clip' was not found through UI Automation`; `LiveUi.FindClipSlot` has since been fixed and named by a test, but not yet re-run against Live |
+| More than one track in a batch | **Outstanding** — the second track of that run failed `ClipNotSelected`, after warning three times that `the clip slot for 'clip' was not found through UI Automation`; `LiveUi.FindClipSlot` has since been fixed and named by a test, but not yet re-run against Live. Since 2026-11-21 the same warning carries the reason (`(outcome=root-missing, …)`, `tree-unreadable`, `tree-truncated`, `absent`, `found-on-reread`), so a miss says which read failed instead of only that one did |
+| Which Live window, and where the clip click lands, on a post-crash desktop | **Code-side closed, live leg outstanding** — the 2026-11-21 failure (Live came back on an untitled set, the click point came from a fraction the code had invented, and that point lay under autostem's own window) is now handled at each of its three steps: the window is chosen by ownership and re-read before every attempt, a point nothing justifies produces no click at all, and a point covered by our window is cleared by moving ours and putting it back after the stage. All of it is unit-tested; **no real Live session has been driven since these changes**, so no live evidence exists for them |
 | Takeover of a session the user had open | **Outstanding** — the same run ended with `Live (pid 20280) did not close on its own; terminating it`, so the save-and-close path still needs to be seen working on a real unsaved set |
 | A set that goes dirty after the close started | **Outstanding** — since 2026-11-19 the takeover re-reads the unsaved marker when a prompt appears and refuses to answer it on a verdict proven before the close began, so a set dirtied mid-close is left open with its prompt untouched; that refusal is exercised only against the fake session, and no real Live run has yet witnessed a set going unsaved between the clean verdict and the prompt |
 | Real separation-time benchmark | **Partly closed** — Live's own 218.2 s / 0.744 RTF is measured **on 12.3.5**; the 12.3.2 run that finished took 212.2 s on the same file but was not instrumented for RSS/VRAM, and the four-run `bench` matrix is not (§6) |

@@ -213,6 +213,16 @@ Source audio is only ever opened for reading.
 | Environment and engine | `LiveNotInstalled`, `LiveVersionUnsupported`, `LiveStartupFailed`, `LiveWindowNotFound`, `LiveLostFocus`, `DesktopLocked`, `LiveCrashed`, `UnexpectedDialog`, `LiveErrorDialog`, `SeparationTimeout` | The batch pauses and the queue stays intact for a resume once the cause is fixed. |
 | Costed this job alone | `SeparationCancelled`, `StemsMissing`, `StemsUnverified`, `PublishFailed` | The batch walks on past them. |
 
+Since 2026-11-21 the two Live-death members say which death it was instead of guessing. `LiveCrashed`
+is now decided from evidence in a fixed order — a crash dump written for this pid outranks an exit
+code, an exit code outranks its absence — and the sentence names the stage ("before it showed a
+window", "while the working set was loading", "mid-separation"), the exit code when one is still
+readable, and the witness: the dump file Windows wrote, with its size and UTC write time, or the words
+`no crash dump for this pid in %LOCALAPPDATA%\CrashDumps`. A death before the first window is reported
+as `LiveStartupFailed`, because that is what it is; a quit with no dump behind it says nothing
+faulted. Both halves come from one fact the old wording got wrong: on this desk a Live fault wrote a
+real dump and **no Application Error event at all**, so the event log was never the witness.
+
 A failure cause is written into the queue file **by name, not by position**, which is measured by a
 test rather than assumed. That is also why a retired member stays declared: an old row still names
 it, and a name this build does not have would make the whole file unreadable.
@@ -303,7 +313,7 @@ src/StemForge.App      WPF desktop app (the product)
 src/StemForge.App/Theme  the SKEER token set, defined once
 tools/StemForge.Cli    headless companion + UI Automation diagnostics (autostem.exe)
 tools/capture-window.ps1  PrintWindow screenshot tool used for the shots above
-tests/StemForge.Tests  364 automated tests (see docs/TEST-REPORT.md for the recorded run)
+tests/StemForge.Tests  457 automated tests (measured 2026-11-22; docs/TEST-REPORT.md §5 records each run)
 docs/SETUP.md          setup guide, overnight operation, the constraints
 docs/LIVE-AUTOMATION.md how the Live automation works, and what it depends on
 docs/TEST-REPORT.md    test report, benchmarks, what is verified and what still needs a check

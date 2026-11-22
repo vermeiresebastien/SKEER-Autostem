@@ -154,12 +154,21 @@ Conditions the automation depends on:
 | Live sessions that are open get saved and closed at Run | A run owns Live. The app lists the sessions that are open and asks **once, before the run starts**; the headless companion does not ask and logs what it closed. Anything still open is saved first - an unsaved set lands in `…\SkeerAutoSTEM\recovered\` under a stamped name. Save your own work up front if you would rather pick the name. A run that takes over Live never discards an open set: if a session has unsaved changes that cannot be named and written to the recovery folder, the run stops before closing anything, names the session it left open, and only a session proven saved - or one with no unsaved changes - is ever closed or terminated. |
 | Live not busy with file analysis | Live accepts the Separate Stems command and drops it while scanning its library. The run presses Live's own analysis-pause control when that scan is in progress, and waits for the status line to go quiet, which on a large library can take minutes. The wait is bounded and the run then continues anyway - what decides whether the command can be taken is Live greying it out or not. |
 | Do not use mouse/keyboard over **Live** while it is being **set up** | The few seconds that select the clip, open the Create menu and tick the dialog's boxes are real input, and taking focus away from Live stops it safely but interrupts the track. **The render itself needs no input**: the moment `Separate` is pressed the screen goes back to whatever window had it, and you can work normally - including over Live - until the next track. |
+| The app window may move sideways while a clip is being clicked | If the Skeer autoSTEM window is the thing covering the point Live said its clip occupies, the run slides it clear of that point - the cheapest of four edge moves, keeping its size - clicks, and puts it back where it was before the next stage. You will see this happen; it is the alternative the app chose over reporting a clip as missing. Turn it off with `"MoveOurWindowForClicks": false` in `…\SkeerAutoSTEM\ui-profile.json` and the run refuses that click and says so instead. It never moves a window that merely shares our title but belongs to another process. |
 | **Live launched on the monitor it starts on** | The window is maximised and coordinates are window-relative, so it survives moving/resizing, but it must stay on that display. |
 | Display scaling | Handled: the app is per-monitor DPI aware. |
 
 The run log (`…\SkeerAutoSTEM\logs\run-<timestamp>.log`, also reachable from **Diagnostics**)
-records timestamps, job stages, results and failure reasons. Diagnostic screenshots from a
-failure land in `logs\screenshots\`.
+records timestamps, job stages, results and failure reasons. Its first line states the clocks once —
+`run log opened at 2026-11-21 17:14:33 local (= 2026-11-21 16:14:33 UTC), UTC+01:00` — because the
+**file names are local time** and the **lines inside are UTC**: a file called `run-20261121-171433`
+opens with a `16:14:33` stamp, and that difference used to be invisible. Read a line in UTC, compare
+it with the taskbar only after applying the offset in the header.
+
+Diagnostic screenshots from a failure land in `logs\screenshots\`. A screenshot is only kept if it can
+be opened: the app reads back the PNG header and, when it does not match, deletes the file and logs
+why (`the window has no rectangle`, `the bytes written were not a PNG`, …) instead of leaving a
+witness nobody can open beside a log line that cites it.
 
 ---
 
