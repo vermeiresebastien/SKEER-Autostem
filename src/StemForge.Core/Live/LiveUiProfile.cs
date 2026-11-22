@@ -12,7 +12,12 @@ namespace StemForge.Core.Live;
 /// </summary>
 public sealed class LiveUiProfile
 {
-    private static readonly string DefaultPath = Path.Combine(AppPaths.Root, "ui-profile.json");
+
+    /// <summary>
+    /// Where the profile is kept. Computed rather than cached so a message that tells a person to
+    /// open this file cannot name a folder from an earlier data root.
+    /// </summary>
+    public static string FilePath => Path.Combine(AppPaths.Root, "ui-profile.json");
 
     // --- Menu bar ---
     /// <summary>Fraction of window width where the "Create" menu title sits.</summary>
@@ -31,9 +36,20 @@ public sealed class LiveUiProfile
     public double MenuBarYFraction { get; set; } = 0.039;
 
     // --- Clip ---
-    /// <summary>Fallback click point for the only audio clip in the working set.</summary>
-    public double ClipXFraction { get; set; } = 0.35;
-    public double ClipYFraction { get; set; } = 0.62;
+    /// <summary>
+    /// An override for where the clip click lands, as a fraction of the window height and width.
+    ///
+    /// Deliberately null rather than a number: a value in these properties is a claim that someone
+    /// chose it, and until 2026-11-21 they were field initialisers the code invented. 0.62 down was
+    /// measured three times on this desk as selecting nothing - the clip sits near 0.10 with the
+    /// Browser panel open - and the run kept clicking it because "the profile says so" was never
+    /// questioned. <see cref="StemForge.Core.Support.JsonStore"/> omits nulls when it writes, so
+    /// finding this key in ui-profile.json means a person typed it, which is what makes it an
+    /// override rather than a default. With neither key present the run uses Live's own reported
+    /// rectangle, or stops and says it has no point it can justify.
+    /// </summary>
+    public double? ClipXFraction { get; set; }
+    public double? ClipYFraction { get; set; }
 
     // --- Timing ---
     public int LiveStartupTimeoutSeconds { get; set; } = 180;
@@ -51,11 +67,24 @@ public sealed class LiveUiProfile
 
     public bool CaptureDiagnosticScreenshots { get; set; } = true;
 
+    /// <summary>
+    /// Whether the batch may move its own window out of the way when that window is what stands
+    /// between a click and Live.
+    ///
+    /// It is the whole of Run A on 2026-11-21: the clip point was inside the Skeer autoSTEM window,
+    /// the guard refused to click through it - correctly - and the job died reporting that Live would
+    /// not separate stems. The move is real and it is visible on screen: the window goes to the nearest
+    /// edge that clears the point and comes back to exactly where it was, including when the stage
+    /// throws. Turn this off to watch a supervised leg decide the same thing without touching the
+    /// desktop, which is the point of making it a key rather than a constant.
+    /// </summary>
+    public bool MoveOurWindowForClicks { get; set; } = true;
+
     public static LiveUiProfile Load()
     {
         try
         {
-            var profile = JsonStore.Load<LiveUiProfile>(DefaultPath);
+            var profile = JsonStore.Load<LiveUiProfile>(FilePath);
             if (profile is not null) return profile;
         }
         catch
@@ -66,7 +95,7 @@ public sealed class LiveUiProfile
         var defaults = new LiveUiProfile();
         try
         {
-            JsonStore.Save(DefaultPath, defaults);
+            JsonStore.Save(FilePath, defaults);
         }
         catch
         {

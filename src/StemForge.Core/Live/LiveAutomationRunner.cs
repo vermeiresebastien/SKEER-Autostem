@@ -40,6 +40,15 @@ public sealed class LiveAutomationRunner : ISeparator
     private readonly int _ownProcessId = Environment.ProcessId;
     private readonly string _diagnosticsFolder = Path.Combine(AppPaths.LogsFolder, "screenshots");
 
+    /// <summary>What this separation asked for and was not allowed to send. Read out at the end.</summary>
+    private readonly InputAudit _inputAudit = new();
+
+    /// <summary>
+    /// What the last clip click was aimed by, so a later "Live still refuses the command" can say
+    /// which of the sources it tried rather than claiming a slot was clicked when only a fraction was.
+    /// </summary>
+    private string _clipPointSource = "nothing was clicked for the clip yet";
+
     public string Name => "Ableton Live (automation)";
 
     public EngineKind Kind => EngineKind.Live;
@@ -52,6 +61,9 @@ public sealed class LiveAutomationRunner : ISeparator
 
     public async Task<SeparationOutcome> SeparateAsync(SeparationRequest request, CancellationToken cancellationToken)
     {
+        _inputAudit.Reset();
+        _clipPointSource = "nothing was clicked for the clip yet";
+
         Process? process = null;
         var setLoaded = false;
         try
@@ -124,7 +136,7 @@ public sealed class LiveAutomationRunner : ISeparator
             LiveLaunchRecord.Clear();
 
             Report(request, JobStage.SelectingClip);
-            SelectClip(mainWindow, spec, request);
+            mainWindow = SelectClip(process, mainWindow, spec, request);
 
             Report(request, JobStage.OpeningStemDialog);
             var dialog = await OpenSeparateStemsDialogAsync(process, mainWindow, spec, request, cancellationToken).ConfigureAwait(false);
@@ -168,6 +180,7 @@ public sealed class LiveAutomationRunner : ISeparator
         catch (LiveAutomationException ex)
         {
             _log.Error(ex.Message, request.Job);
+            if (_inputAudit.Summary() is { } refused) _log.Warn(refused, request.Job);
             CaptureDiagnostic(process, request, ex.Kind.ToString());
             return SeparationOutcome.Failure(ex.Kind, ex.Message);
         }
@@ -223,6 +236,15 @@ public sealed class LiveAutomationRunner : ISeparator
             ?? throw new LiveAutomationException(ErrorKind.LiveStartupFailed, "Could not start Ableton Live.");
     }
 
+    /// <summary>
+    /// Waits for the window this run will drive, and says in the log which one that turned out to be.
+    ///
+    /// This is the point where a post-crash desktop is decided. Live can come back owning two
+    /// windows - the working set named after us and an untitled set of its own - and the old rule
+    /// ("longest titled window wins") picked between them by appearance while saying nothing about
+    /// the choice. <see cref="LiveWindowChoice"/> picks by ownership and always explains itself, so
+    /// the run either has its own set, or says which window it refused and why it is still waiting.
+    /// </summary>
     private async Task<IntPtr> WaitForMainWindowAsync(Process process, SeparationRequest request, CancellationToken ct)
     {
         var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(_profile.LiveStartupTimeoutSeconds);
@@ -230,14 +252,41 @@ public sealed class LiveAutomationRunner : ISeparator
         var answered = new Dictionary<IntPtr, int>();
         var described = new HashSet<IntPtr>();
 
+        // Every verdict but Chosen is a fallback or a refusal, and each only needs saying once: this
+        // loop runs twice a second for three minutes.
+        var reported = new HashSet<LiveWindowChoice.Verdict>();
+        var lastLook = "Live owns no visible window yet";
+
         while (DateTime.UtcNow < deadline)
         {
-            CheckAbort(process, request, interacting: false);
+            CheckAbort(process, request, LiveDeaths.Stage.Startup, interacting: false);
 
-            var main = LiveProcessWindows.MainWindow(process.Id);
-            if (main is not null)
+            // The runner always starts its own Live (LaunchLive) after closing the ones it found, so
+            // a window here is either our working set, an orphan of a launch that did not get as far
+            // as loading it, or a set Live restored for itself. launchedByUs is what separates the
+            // second from a session that belongs to somebody else.
+            var pick = LiveWindowChoice.Pick(LiveProcessWindows.ForProcess(process.Id), launchedByUs: true);
+            lastLook = pick.Explanation;
+
+            if (pick.Window is null)
             {
-                handle = main.Handle;
+                if (reported.Add(pick.Verdict))
+                    _log.Warn($"no Live window to drive yet: {pick.Explanation}", request.Job);
+            }
+            else if (pick.Verdict == LiveWindowChoice.Verdict.Chosen)
+            {
+                handle = pick.Window.Handle;
+                _log.Info($"the run's Live window: {pick.Explanation}", request.Job);
+                break;
+            }
+            else
+            {
+                // The old rule, kept on purpose: a working set still loading has no marker in its
+                // title yet, so refusing to start would break every healthy run. What changed is that
+                // the fallback is now named in the log instead of being the silent default.
+                handle = pick.Window.Handle;
+                _log.Warn($"the run's Live window is a fallback, not the working set: {pick.Explanation}",
+                    request.Job);
                 break;
             }
 
@@ -252,7 +301,8 @@ public sealed class LiveAutomationRunner : ISeparator
         }
 
         if (handle == IntPtr.Zero)
-            throw new LiveAutomationException(ErrorKind.LiveWindowNotFound, "Ableton Live did not open a window in time.");
+            throw new LiveAutomationException(ErrorKind.LiveWindowNotFound,
+                $"Ableton Live did not open a window in time; last look: {lastLook}.");
 
         if (!WindowControl.TryActivate(handle))
         {
@@ -265,6 +315,33 @@ public sealed class LiveAutomationRunner : ISeparator
         WindowControl.Maximize(handle);
         await Task.Delay(500, ct).ConfigureAwait(false);
         return handle;
+    }
+
+    /// <summary>
+    /// The window this run should be driving at the moment the question is asked.
+    ///
+    /// Live replaces its own top-level window while a set finishes loading, and the run used to carry
+    /// one handle from the startup poll through the whole batch. A click made after the swap went to a
+    /// window that no longer exists and came back as "Live refused", which is how a healthy desktop got
+    /// diagnosed as a missing clip. Asking again is one EnumWindows; it changes no click that was
+    /// already landing where it should.
+    /// </summary>
+    private IntPtr ResolveLiveWindow(Process process, IntPtr current, SeparationRequest request)
+    {
+        var pick = LiveWindowChoice.Pick(LiveProcessWindows.ForProcess(process.Id), launchedByUs: true);
+
+        if (pick.Window is not { } window)
+        {
+            _log.Warn($"re-reading Live's windows gave nothing to drive ({pick.Explanation}); " +
+                      "continuing with the window already in hand", request.Job);
+            return current;
+        }
+
+        if (window.Handle == current) return current;
+
+        _log.Info($"Live's window changed: #{(long)current:x} -> #{(long)window.Handle:x} " +
+                  $"({pick.Explanation})", request.Job);
+        return window.Handle;
     }
 
     /// <summary>
@@ -405,7 +482,7 @@ public sealed class LiveAutomationRunner : ISeparator
 
         while (DateTime.UtcNow < deadline)
         {
-            CheckAbort(process, request, interacting: true);
+            CheckAbort(process, request, LiveDeaths.Stage.SetLoad, interacting: true);
 
             if (!await HandleUnexpectedDialogsAsync(process, mainWindow, request, ct).ConfigureAwait(false))
                 throw new LiveAutomationException(ErrorKind.UnexpectedDialog,
@@ -512,7 +589,11 @@ public sealed class LiveAutomationRunner : ISeparator
             var escape = GuardedInput.PressKey(dialog.Handle, InputSimulator.VkEscape,
                 $"escaped '{dialog.Title}'");
 
-            if (!escape.Injected) _log.Warn($"{escape.Sentence}", request.Job);
+            if (!escape.Injected)
+            {
+                _inputAudit.Record(escape);
+                _log.Warn($"{escape.Sentence}", request.Job);
+            }
         }
         catch
         {
@@ -556,70 +637,228 @@ public sealed class LiveAutomationRunner : ISeparator
     // Clip selection and the Separate Stems dialog
     // ------------------------------------------------------------------
 
-    private void SelectClip(IntPtr mainWindow, AudioClipSpec spec, SeparationRequest request)
+    /// <summary>
+    /// Selects the source clip and hands back the window it drove. The caller keeps that handle for
+    /// the rest of the stage: a run that clicked a live window and then went on to read a dead one
+    /// reports the wrong thing about both.
+    /// </summary>
+    private IntPtr SelectClip(Process process, IntPtr mainWindow, AudioClipSpec spec, SeparationRequest request)
     {
+        // Asked again here, rather than trusting the handle picked during startup, because this is the
+        // first click of the run and the set has finished loading between the two.
+        mainWindow = ResolveLiveWindow(process, mainWindow, request);
         FocusLive(mainWindow);
 
+        // Live exposes the session clip slot as a Group whose name is
+        // "<clip name>, stopped, in track <track>, scene <n>". Measured against Live 12.3.5,
+        // that Group carries no selection pattern, so the only honest way to select it is the
+        // click a person would make, on the rectangle Live itself reports for the slot.
         var root = LiveUi.FromHandle(mainWindow);
-        if (root is not null)
+        var clip = root is null
+            ? null
+            : LiveUi.WaitFor(() => LiveUi.FindClipSlot(root, spec.ClipName), TimeSpan.FromSeconds(5));
+
+        if (clip is not null && LiveUi.TryClick(clip))
         {
-            // Live exposes the session clip slot as a Group whose name is
-            // "<clip name>, stopped, in track <track>, scene <n>". Measured against Live 12.3.5,
-            // that Group carries no selection pattern, so the only honest way to select it is the
-            // click a person would make, on the rectangle Live itself reports for the slot.
-            var clip = LiveUi.WaitFor(() => LiveUi.FindClipSlot(root, spec.ClipName), TimeSpan.FromSeconds(5));
-            if (clip is not null && LiveUi.TryClick(clip))
+            _log.Info($"clicked the clip slot '{LiveUi.Name(clip)}' to select it", request.Job);
+
+            // The slot's own rectangle, restated as the profile's units. The fractions are stale on
+            // this machine - three clicks at 0.62 selected nothing - and the honest way to re-earn
+            // them is to write down where Live says the clip is, not to measure a screenshot that may
+            // have been rendered at another scale.
+            var slot = LiveUi.ClickablePoint(clip);
+            var window = WindowControl.GetRect(mainWindow);
+            if (slot is not null && window is not null && window.Width > 0 && window.Height > 0)
             {
-                _log.Info($"clicked the clip slot '{LiveUi.Name(clip)}' to select it", request.Job);
-
-                // The slot's own rectangle, restated as the fallback's units. ClipYFraction is
-                // stale on this machine - three clicks at 0.62 selected nothing - and the honest
-                // way to re-earn it is to write down where Live says the clip is, not to measure a
-                // screenshot that may have been rendered at another scale.
-                var slot = LiveUi.ClickablePoint(clip);
-                var window = WindowControl.GetRect(mainWindow);
-                if (slot is not null && window is not null && window.Width > 0 && window.Height > 0)
-                {
-                    _log.Info($"the clip lives at window-relative " +
-                              $"{(slot.Value.X - window.X) / (double)window.Width:F3}," +
-                              $"{(slot.Value.Y - window.Y) / (double)window.Height:F3} " +
-                              "(ui-profile.json's ClipXFraction, ClipYFraction)", request.Job);
-                }
-
-                Thread.Sleep(300);
-                return;
+                _log.Info($"the clip lives at window-relative " +
+                          $"{(slot.Value.X - window.X) / (double)window.Width:F3}," +
+                          $"{(slot.Value.Y - window.Y) / (double)window.Height:F3} " +
+                          "(ui-profile.json's ClipXFraction, ClipYFraction)", request.Job);
             }
 
-            var near = clip is null ? string.Join(", ", LiveUi.Descendants(root)
-                    .Select(LiveUi.Name)
-                    .Where(n => n.Contains(spec.ClipName, StringComparison.OrdinalIgnoreCase)
-                                && n.Length <= spec.ClipName.Length + 60)
-                    .Distinct()
-                    .Take(6))
-                : string.Empty;
-
-            _log.Warn($"the clip slot for '{spec.ClipName}' was not found through UI Automation" +
-                      (near.Length == 0 ? "" : $"; what Live does name after it: [{near}]"), request.Job);
+            _clipPointSource = "the slot's own rectangle, clicked through UI Automation";
+            Thread.Sleep(300);
+            return mainWindow;
         }
 
+        // One trip across the tree serves both questions: what to say about the slot that could not
+        // be clicked, and which rectangle Live reported for it. Reading twice would ask Live for the
+        // same 4000-element walk in the middle of a run that is already waiting on it.
+        var lookup = LiveUi.LookupClipSlot(mainWindow, spec.ClipName);
+
+        if (clip is null)
+        {
+            // The five-second wait above only answers "was the slot there yet". It cannot answer why
+            // it was not, and the four answers need four different actions - so the miss is read out
+            // of the tree here, from a fresh root, because a handle that went stale during the wait
+            // is itself one of the answers.
+            _log.Warn(LiveUi.DescribeClipMiss(lookup, spec.ClipName), request.Job);
+        }
+        else
+        {
+            // A different failure and a different sentence: here the tree was read and the slot was in
+            // it, so the only complaint is that the click was refused.
+            _inputAudit.Record("element-click-refused", $"'{LiveUi.Name(clip)}' was found and not clickable");
+            _log.Warn($"the clip slot for '{spec.ClipName}' is in Live's tree, named " +
+                      $"'{LiveUi.Name(clip)}', but clicking it was refused; a coordinate click follows",
+                      request.Job);
+        }
+
+        ClickClipAtReportedPoint(mainWindow, lookup, spec, request);
+        return mainWindow;
+    }
+
+    /// <summary>
+    /// Clicks a point that something else chose.
+    ///
+    /// Either Live reported the rectangle, or the operator wrote the fractions into
+    /// ui-profile.json. Nothing in between: the run used to fall back on the 0.35,0.62 that happened
+    /// to be initialised in the profile class, clicked at a point that was our own window, and then
+    /// reported that the clip was missing.
+    /// </summary>
+    private void ClickClipAtReportedPoint(
+        IntPtr mainWindow, LiveUi.ClipLookup lookup, AudioClipSpec spec, SeparationRequest request)
+    {
         var rect = WindowControl.GetRect(mainWindow)
             ?? throw new LiveAutomationException(ErrorKind.LiveWindowNotFound, "The Live window disappeared.");
 
-        var (x, y) = rect.FractionPoint(_profile.ClipXFraction, _profile.ClipYFraction);
+        var decision = ClipPoint.Decide(
+            lookup.Geometry, _profile.ClipXFraction, _profile.ClipYFraction, rect, spec.ClipName);
 
-        _log.Info($"selecting clip with a window-relative click at {x},{y}", request.Job);
+        if (decision.Kind == ClipPoint.Source.Refuse)
+            throw new LiveAutomationException(ErrorKind.ClipNotSelected,
+                ClipPoint.NoJustifiablePoint(
+                    spec.ClipName, _profile.ClipXFraction, _profile.ClipYFraction,
+                    LiveUi.DescribeClipMiss(lookup, spec.ClipName)));
+
+        var at = decision.At!.Value;
+        _clipPointSource = decision.Kind == ClipPoint.Source.LiveGeometry
+            ? $"a rectangle Live reported ({decision.Explanation})"
+            : "the fractions set in ui-profile.json";
+
+        _log.Info(decision.Explanation, request.Job);
+        _log.Info($"selecting clip by clicking {at.X},{at.Y}", request.Job);
 
         // Re-verified inside the guard, and that is the point: Live was focused above, then UI
         // Automation spent up to five seconds looking for the slot, and whatever the user focused in
         // those seconds is what an unguarded click at these coordinates would have pressed.
-        var click = GuardedInput.Click(mainWindow, new System.Drawing.Point(x, y), "selected the clip slot");
+        var click = GuardedInput.Click(mainWindow, at, "selected the clip slot");
+        _inputAudit.Record(click);
+
+        // There is one obstruction this run is allowed to remove, and it is the one that killed Run A:
+        // our own window standing where the clip is. The guard was right to refuse - the click really
+        // would have landed on us - so the answer is to move, not to loosen the guard.
+        if (!click.Injected && click.Reason == GuardedInput.CoveredAtTheTargetPoint)
+            click = TryClickWithOursOutOfTheWay(mainWindow, at, rect, click, request);
+
         if (!click.Injected)
             throw new LiveAutomationException(click.Kind,
                 $"Skeer autoSTEM could not find the clip slot through Live's accessibility tree and " +
-                $"then could not click where its window geometry says the clip is - it {click.Sentence}. " +
+                $"then could not click at {at.X},{at.Y}, the point it had for the clip - it {click.Sentence}. " +
                 "Nothing was clicked. Bring Live to the front and resume the batch.");
 
         Thread.Sleep(350);
+    }
+
+    /// <summary>
+    /// Moves our own window clear of <paramref name="at"/>, clicks once more, and puts the window back.
+    ///
+    /// Three rules hold it in. The retry happens only when the hit test says the covering window
+    /// belongs to this process - another application's window is not ours to shove aside, and moving
+    /// for it would uncover nothing. The second click goes through the same guard, so a move that did
+    /// not clear the point is refused again rather than sent blind. And the restore sits in a
+    /// <c>finally</c>, because a stage that throws while our window is parked at a screen edge leaves
+    /// somebody else with a desktop they did not arrange.
+    ///
+    /// Returns the refusal unchanged when the profile says not to move: a supervised leg watches the
+    /// pointer and wants to see the decision, not the dodge.
+    /// </summary>
+    private InjectionResult TryClickWithOursOutOfTheWay(
+        IntPtr mainWindow,
+        System.Drawing.Point at,
+        WindowRect liveRect,
+        InjectionResult refused,
+        SeparationRequest request)
+    {
+        var covering = GuardedInput.RootOf(
+            NativeMethods.WindowFromPoint(new NativeMethods.POINT { X = at.X, Y = at.Y }));
+        if (covering == IntPtr.Zero) return refused;
+
+        var ourRect = WindowControl.GetRect(covering);
+        if (ourRect is null)
+        {
+            _log.Info("the window on top of that point could not be measured; still refusing", request.Job);
+            return refused;
+        }
+
+        NativeMethods.GetWindowThreadProcessId(covering, out var coveringPid);
+        var coveringTitle = WindowControl.GetTitle(covering);
+        var ourTitle = WindowControl.GetMainWindowTitle(Process.GetCurrentProcess());
+
+        var decision = SelfOcclusion.Decide(
+            refused.Reason, coveringTitle, ourTitle, liveRect, ourRect);
+
+        if (!_profile.MoveOurWindowForClicks)
+        {
+            _log.Info($"would move our own window off the clip point, but MoveOurWindowForClicks is " +
+                      $"off in ui-profile.json; refusing as the guard said ({decision.Reason})", request.Job);
+            return refused;
+        }
+
+        if (decision.Outcome != SelfOcclusion.Outcome.Move)
+        {
+            _log.Info($"not moving any window: {decision.Reason}", request.Job);
+            return refused;
+        }
+
+        // The process id is the proof; the title test above is the second opinion. Both have to agree
+        // that the window on top of Live is the one this process is asking to move.
+        if (coveringPid != (uint)_ownProcessId)
+        {
+            _log.Info($"'{coveringTitle}' has our window's title but belongs to another process; " +
+                      "not moving it", request.Job);
+            return refused;
+        }
+
+        var plan = SelfOcclusion.MakePlan(covering, ourRect, at);
+        if (plan is null)
+        {
+            _log.Info("our window does not reach the click point after all; still refusing", request.Job);
+            return refused;
+        }
+
+        if (!WindowControl.TryMove(covering, plan.MovedTo, out var landed))
+        {
+            _log.Warn($"move did not clear the point; still refusing (asked for " +
+                      $"{plan.MovedTo.X},{plan.MovedTo.Y}, the window is at {landed.X},{landed.Y})", request.Job);
+            WindowControl.TryMove(covering, plan.Saved, out _);
+            return refused;
+        }
+
+        _log.Info($"moved the Skeer autoSTEM window off Live's click target (restored after the " +
+                  $"stage): to {plan.MovedTo.X},{plan.MovedTo.Y} to clear the click at {at.X},{at.Y}",
+                  request.Job);
+
+        try
+        {
+            // Live has to be brought forward again: moving our window aside does not hand the
+            // foreground back to Live, and the guard asks for the foreground as well as the point.
+            FocusLive(mainWindow);
+
+            var retry = GuardedInput.Click(mainWindow, at, "selected the clip slot after moving our window");
+            _inputAudit.Record(retry);
+
+            if (!retry.Injected)
+                _log.Warn($"move did not clear the point; still refusing - it {retry.Sentence}", request.Job);
+
+            return retry;
+        }
+        finally
+        {
+            if (!WindowControl.TryMove(covering, plan.Saved, out _))
+                _log.Warn($"the Skeer autoSTEM window could not be put back at " +
+                          $"{plan.Saved.X},{plan.Saved.Y} - it is where the click left it", request.Job);
+        }
     }
 
     /// <summary>How many times the command is offered to Live before the run calls it impossible.</summary>
@@ -660,6 +899,11 @@ public sealed class LiveAutomationRunner : ISeparator
 
         for (var attempt = 1; attempt <= SeparateStemsAttempts; attempt++)
         {
+            // Every attempt asks Live for its windows again. This is the loop where the run spends
+            // its time waiting on Live's own work, and a verdict of "greyed out" is only worth
+            // reporting if the command was aimed at a window that still exists.
+            mainWindow = ResolveLiveWindow(process, mainWindow, request);
+
             await WaitForLiveToSettleAsync(mainWindow, request, JobStage.OpeningStemDialog, ct).ConfigureAwait(false);
             FocusLive(mainWindow);
 
@@ -672,7 +916,7 @@ public sealed class LiveAutomationRunner : ISeparator
                 _log.Warn($"attempt {attempt}: Live's Separate Stems command is greyed out, " +
                           "so the clip is being selected again before it is asked for", request.Job);
                 CloseOpenMenus(process, mainWindow, request);
-                SelectClip(mainWindow, spec, request);
+                mainWindow = SelectClip(process, mainWindow, spec, request);
 
                 // Greyed out is the more useful answer of the two, so a retry that managed no
                 // more than failing to open the menu does not get to erase it.
@@ -705,7 +949,7 @@ public sealed class LiveAutomationRunner : ISeparator
             throw new LiveAutomationException(ErrorKind.ClipNotSelected,
                 "Ableton Live has 'Separate Stems to New Audio Tracks' in its Create menu but keeps it " +
                 "greyed out, which is Live's way of saying no audio clip is selected. Skeer autoSTEM " +
-                "clicked the clip slot and Live still refuses the command.");
+                $"aimed the clip click at {_clipPointSource} and Live still refuses the command.");
 
         throw new LiveAutomationException(ErrorKind.LiveErrorDialog,
             $"Live would not open the Separate Stems dialog after {SeparateStemsAttempts} attempts" +
@@ -756,7 +1000,11 @@ public sealed class LiveAutomationRunner : ISeparator
                 var click = GuardedInput.Click(
                     mainWindow, new System.Drawing.Point(x, y), "opened Live's Create menu by point");
 
-                if (!click.Injected) _log.Warn(click.Sentence, request.Job);
+                if (!click.Injected)
+                {
+                    _inputAudit.Record(click);
+                    _log.Warn(click.Sentence, request.Job);
+                }
             });
         }
 
@@ -1005,7 +1253,10 @@ public sealed class LiveAutomationRunner : ISeparator
 
         var escape = GuardedInput.PressKey(target, InputSimulator.VkEscape, "closed Live's menu");
         if (!escape.Injected)
+        {
+            _inputAudit.Record(escape);
             _log.Warn($"{escape.Sentence} - a half-open menu may be left for the next attempt", request.Job);
+        }
     }
 
     /// <summary>
@@ -1125,7 +1376,7 @@ public sealed class LiveAutomationRunner : ISeparator
 
         while (DateTime.UtcNow < deadline)
         {
-            CheckAbort(process, request, interacting: false);
+            CheckAbort(process, request, LiveDeaths.Stage.Rendering, interacting: false);
 
             var current = SnapshotStems(request);
             var now = DateTime.UtcNow;
@@ -1411,12 +1662,12 @@ public sealed class LiveAutomationRunner : ISeparator
     /// and Live holding the foreground. A render that is already running needs neither, and
     /// stopping one because the user locked the screen and walked away was itself a defect.
     /// </summary>
-    private void CheckAbort(Process process, SeparationRequest request, bool interacting)
+    private void CheckAbort(Process process, SeparationRequest request, LiveDeaths.Stage stage, bool interacting)
     {
         if (interacting) DesktopGuard.Require(" while answering a Live prompt");
 
         if (!LiveProcessWindows.IsAlive(process.Id))
-            throw new LiveAutomationException(ErrorKind.LiveCrashed, "Ableton Live exited unexpectedly.");
+            throw LiveDied(stage, process, request);
 
         var foreground = WindowControl.GetForegroundWindow();
         NativeMethods.GetWindowThreadProcessId(foreground, out var foregroundPid);
@@ -1458,6 +1709,32 @@ public sealed class LiveAutomationRunner : ISeparator
         if (!WindowControl.TryActivate(mainWindow))
             throw new LiveAutomationException(ErrorKind.LiveLostFocus, "Could not focus the Ableton Live window.");
         Thread.Sleep(200);
+    }
+
+    /// <summary>
+    /// Gathers what the machine still says about a Live that has gone and turns it into the throw.
+    /// Every part is best-effort on purpose: the exit code and the crash dump are read after the
+    /// process is already dead, so a run must still be able to report the death if neither is left.
+    /// </summary>
+    private LiveAutomationException LiveDied(LiveDeaths.Stage stage, Process process, SeparationRequest request)
+    {
+        var exit = LiveDeaths.TryReadExitCode(process);
+
+        DateTime? startedUtc = null;
+        try
+        {
+            startedUtc = process.StartTime.ToUniversalTime();
+        }
+        catch
+        {
+            // Without a start the witness cannot be aged, and an unaged dump is still a dump.
+        }
+
+        var dump = LiveCrashWitness.FindFor(process.StartInfo.FileName, process.Id, startedUtc);
+        var verdict = LiveDeaths.Judge(stage, exit, dump);
+
+        _log.Warn(verdict.Sentence, request.Job);
+        return new LiveAutomationException(verdict.Error, verdict.Sentence);
     }
 
     /// <summary>
@@ -1511,30 +1788,67 @@ public sealed class LiveAutomationRunner : ISeparator
 
         try
         {
-            var name = $"{DateTime.Now:yyyyMMdd-HHmmss}-{reason}.png";
+            var name = $"{LogClock.LocalStamp()}-{reason}.png";
 
+            ScreenCapture.CaptureAttempt? windowShot = null;
             if (process is not null)
             {
                 var main = LiveProcessWindows.MainWindow(process.Id);
                 if (main is not null)
                 {
-                    var path = ScreenCapture.TrySaveWindow(main.Handle, _diagnosticsFolder, name);
-                    if (path is not null)
+                    windowShot = ScreenCapture.TrySaveWindow(
+                        main.Handle, _diagnosticsFolder, name, "live-window");
+
+                    if (windowShot.Wrote)
                     {
-                        _log.Info($"diagnostic screenshot: {path}", request.Job);
+                        _log.Info(DiagnosticLine(windowShot), request.Job);
                         return;
                     }
                 }
             }
 
+            // The desktop is a worse witness than Live's own window, so it is only taken when the
+            // window capture did not survive, and the log says which of the two it is.
             using var desktop = ScreenCapture.CaptureDesktop();
-            _log.Info($"diagnostic screenshot: {ScreenCapture.Save(desktop, _diagnosticsFolder, name)}", request.Job);
+            var desktopShot = ScreenCapture.TrySaveVerified(
+                desktop, _diagnosticsFolder, name, "desktop");
+
+            if (desktopShot.Wrote && windowShot is not null)
+            {
+                _log.Info($"the Live window itself produced no file ({DiagnosticLine(windowShot)}); " +
+                          "the next line is the whole desktop instead", request.Job);
+            }
+
+            _log.Info(DiagnosticLine(desktopShot), request.Job);
         }
-        catch
+        catch (Exception ex)
         {
-            // Diagnostics are best effort and must never mask the real failure.
+            // Diagnostics are best effort and must never mask the real failure - but saying nothing
+            // at all is how a 1.8 MB all-zero screenshot ended up being cited as evidence. This Warns
+            // and returns; the exception the caller is about to raise is still the one that matters.
+            _log.Warn($"no diagnostic screenshot was written (diagnostic-capture-threw: {ex.Message})",
+                      request.Job);
         }
     }
+
+    /// <summary>
+    /// One line per outcome, naming the branch that wrote it and how many bytes survived. A
+    /// diagnostic you cannot open is reported as missing rather than silently not there.
+    /// </summary>
+    private static string DiagnosticLine(ScreenCapture.CaptureAttempt attempt) => attempt.Failure switch
+    {
+        ScreenCapture.CaptureFailure.None =>
+            $"diagnostic screenshot: {attempt.Path} ({attempt.Bytes} bytes, from {attempt.Source})",
+        ScreenCapture.CaptureFailure.RectUnavailable =>
+            $"no diagnostic screenshot was written (rect-unavailable from {attempt.Source}: " +
+            $"{attempt.Detail ?? "no rectangle could be read"})",
+        ScreenCapture.CaptureFailure.CaptureThrew =>
+            $"no diagnostic screenshot was written (capture-threw from {attempt.Source}: {attempt.Detail})",
+        ScreenCapture.CaptureFailure.SaveThrew =>
+            $"no diagnostic screenshot was written (save-threw from {attempt.Source}: {attempt.Detail})",
+        _ => $"no diagnostic screenshot was kept (content-unverified from {attempt.Source}: " +
+             $"{attempt.Detail ?? "the bytes written were not a PNG"} - the file was deleted)",
+    };
 
     /// <summary>
     /// Closing a working session uses the same path as taking one over, because the prompts Live

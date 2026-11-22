@@ -1,10 +1,13 @@
 using System.IO;
+using StemForge.Core.Logging;
 
 namespace StemForge.App;
 
 /// <summary>
 /// Minimal startup trace. A desktop app that fails before its window appears leaves no
 /// console output, so the first few steps are recorded to a file next to the app's data.
+/// Stamps are local, the same convention as every file name this app writes; a run log's
+/// body lines are UTC and name their offset on their first line.
 /// </summary>
 internal static class StartupTrace
 {
@@ -23,7 +26,7 @@ internal static class StartupTrace
             lock (Gate)
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
-                File.AppendAllText(FilePath, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} {message}{Environment.NewLine}");
+                File.AppendAllText(FilePath, $"{LogClock.LocalTime()} {message}{Environment.NewLine}");
             }
         }
         catch

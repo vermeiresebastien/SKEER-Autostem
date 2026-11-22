@@ -28,12 +28,17 @@ public sealed class RunLog : IDisposable
         Directory.CreateDirectory(AppPaths.LogsFolder);
         FilePath = filePath ?? Path.Combine(
             AppPaths.LogsFolder,
-            $"run-{DateTime.Now:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}"[..30] + ".log");
+            $"run-{LogClock.LocalStamp()}-{Guid.NewGuid():N}"[..30] + ".log");
 
         _writer = new StreamWriter(new FileStream(FilePath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite))
         {
             AutoFlush = true,
         };
+
+        // The header states the relationship between this file's name and the timestamps inside it.
+        // Both clocks come from one instant so the pair cannot be a few milliseconds apart.
+        var utc = DateTime.UtcNow;
+        Write(LogLevel.Info, LogClock.Header(TimeZoneInfo.ConvertTime(utc, TimeZoneInfo.Local), utc), null);
     }
 
     public void Info(string message, Job? job = null) => Write(LogLevel.Info, message, job);

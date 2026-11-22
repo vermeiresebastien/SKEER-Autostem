@@ -15,6 +15,14 @@ internal static class NativeMethods
 
     public const uint DesiredRightsReadObjects = 0x0001;
 
+    /// <summary>Move without becoming the foreground window - the batch must not take the screen.</summary>
+    public const uint SwpNoActivate = 0x0010;
+
+    /// <summary>Move without reordering: which window is on top is the thing being tested, not changed.</summary>
+    public const uint SwpNoZOrder = 0x0004;
+
+    public const uint SwpNoSize = 0x0001;
+
     [DllImport("user32.dll", SetLastError = true)]
     public static extern IntPtr GetForegroundWindow();
 

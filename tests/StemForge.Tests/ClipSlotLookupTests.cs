@@ -1,0 +1,135 @@
+using System;
+using StemForge.Core.Live.Automation;
+using Xunit;
+
+namespace StemForge.Tests;
+
+/// <summary>
+/// A clip miss has to say which of four things happened.
+///
+/// Run A on 2026-11-21 printed "the clip slot for 'clip' was not found through UI Automation" four
+/// times with nothing after it. That line is printed whether Live's tree could not be read at all,
+/// whether the read stopped at the scan's own cap, and whether the session genuinely had no such
+/// slot - and those three need three different actions. The opener is quoted verbatim from the
+/// shipped wording so a reader searching an old log for the phrase still lands here.
+/// </summary>
+public class ClipSlotLookupTests
+{
+    private const string Title = "autoSTEM Working Set - Ableton Live 12 Suite";
+    private const string Opener = "the clip slot for 'clip' was not found through UI Automation";
+
+    private static LiveUi.ClipLookup Lookup(
+        LiveUi.ClipOutcome outcome,
+        int read = 0,
+        int total = 0,
+        params string[] neighbours) => new()
+        {
+            Outcome = outcome,
+            ElementCount = read,
+            TotalCount = total,
+            RootTitle = Title,
+            RootHandle = new IntPtr(0x1234),
+            NeighbourNames = neighbours,
+        };
+
+    [Theory]
+    [InlineData(LiveUi.ClipOutcome.RootMissing, "root-missing")]
+    [InlineData(LiveUi.ClipOutcome.TreeUnreadable, "tree-unreadable")]
+    [InlineData(LiveUi.ClipOutcome.TreeTruncated, "tree-truncated")]
+    [InlineData(LiveUi.ClipOutcome.Absent, "absent")]
+    public void EveryMissNamesItsOwnCause(LiveUi.ClipOutcome outcome, string token)
+    {
+        var line = LiveUi.DescribeClipMiss(Lookup(outcome, 4000, 6211), "clip");
+
+        Assert.StartsWith(Opener, line);
+        Assert.Contains($"outcome={token}", line);
+    }
+
+    /// <summary>
+    /// The whole point of the split: unreadable and absent used to be the same sentence, and only
+    /// one of them means "Live's tree is not answering" rather than "the clip is not in the session".
+    /// </summary>
+    [Fact]
+    public void AnUnreadableTreeIsNotReportedAsAnEmptySession()
+    {
+        var unreadable = LiveUi.DescribeClipMiss(Lookup(LiveUi.ClipOutcome.TreeUnreadable), "clip");
+        var absent = LiveUi.DescribeClipMiss(Lookup(LiveUi.ClipOutcome.Absent, 2871, 2871), "clip");
+
+        Assert.Contains("could not be read at all", unreadable);
+        Assert.DoesNotContain("elements read", unreadable);
+        Assert.Contains("2871 elements read", absent);
+        Assert.DoesNotContain("could not be read at all", absent);
+        Assert.NotEqual(unreadable, absent);
+    }
+
+    [Fact]
+    public void ATruncatedReadSaysHowMuchWasSkipped()
+    {
+        var line = LiveUi.DescribeClipMiss(Lookup(LiveUi.ClipOutcome.TreeTruncated, 4000, 6211), "clip");
+
+        Assert.Contains("4000 of 6211 elements read", line);
+    }
+
+    [Fact]
+    public void TheWindowTheSearchUsedIsNamed()
+    {
+        foreach (var outcome in new[]
+                 {
+                     LiveUi.ClipOutcome.TreeUnreadable,
+                     LiveUi.ClipOutcome.TreeTruncated,
+                     LiveUi.ClipOutcome.Absent,
+                 })
+        {
+            var line = LiveUi.DescribeClipMiss(Lookup(outcome, 120, 120), "clip");
+
+            Assert.Contains(Title, line);
+            Assert.Contains("0x1234", line);
+        }
+    }
+
+    /// <summary>
+    /// The neighbour list is the part that made the old line actionable when it was non-empty, and it
+    /// keeps its exact wording. An empty one now says so instead of printing nothing.
+    /// </summary>
+    [Fact]
+    public void WhatLiveDoesNameIsStillQuoted()
+    {
+        var line = LiveUi.DescribeClipMiss(
+            Lookup(LiveUi.ClipOutcome.Absent, 120, 120, "clip, stopped", "clip2, stopped, in track 1-Audio, scene 1"),
+            "clip");
+
+        Assert.Contains("; what Live does name after it: [clip, stopped, clip2, stopped, in track 1-Audio, scene 1]", line);
+    }
+
+    [Fact]
+    public void NothingMatchingAtAllIsSaidOutLoud()
+    {
+        var line = LiveUi.DescribeClipMiss(Lookup(LiveUi.ClipOutcome.Absent, 120, 120), "clip");
+
+        Assert.Contains("nothing in the tree contains 'clip' either", line);
+        Assert.DoesNotContain("what Live does name after it", line);
+    }
+
+    [Fact]
+    public void ASlotThatAppearedLateIsNotCalledMissing()
+    {
+        var line = LiveUi.DescribeClipMiss(Lookup(LiveUi.ClipOutcome.Found, 120, 120), "clip");
+
+        Assert.Contains("found-on-reread", line);
+        Assert.DoesNotContain("outcome=absent", line);
+    }
+
+    /// <summary>
+    /// The only lookup that can be exercised without a desktop: a null handle is answered by the
+    /// wrapper itself, so nothing here touches UI Automation or clicks anything.
+    /// </summary>
+    [Fact]
+    public void AWindowWithNoAutomationRootIsNotReportedAsAnEmptySession()
+    {
+        var lookup = LiveUi.LookupClipSlot(IntPtr.Zero, "clip");
+
+        Assert.Equal(LiveUi.ClipOutcome.RootMissing, lookup.Outcome);
+        Assert.Null(lookup.Slot);
+        Assert.Contains("root-missing", LiveUi.DescribeClipMiss(lookup, "clip"));
+    }
+}

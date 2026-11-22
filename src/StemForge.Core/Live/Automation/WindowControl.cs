@@ -236,6 +236,30 @@ public static class WindowControl
         return ok;
     }
 
+    /// <summary>
+    /// Moves a window without touching anything else about it, and says whether it landed.
+    ///
+    /// <c>SWP_NOACTIVATE | SWP_NOZORDER</c> is the whole point of the pair: a batch that needs a clear
+    /// line to Live cannot get one by activating its own window, and the z-order is what decided which
+    /// window the click would have reached. The size is left to the window itself. The read-back is
+    /// asked because <c>SetWindowPos</c> returns true for a window that Windows then moved back, which
+    /// is what an owned or snapped window does.
+    /// </summary>
+    public static bool TryMove(IntPtr hWnd, WindowRect to, out WindowRect whereItLanded)
+    {
+        whereItLanded = GetRect(hWnd) ?? to;
+        if (!NativeMethods.IsWindow(hWnd)) return false;
+
+        var flags = NativeMethods.SwpNoActivate | NativeMethods.SwpNoZOrder | NativeMethods.SwpNoSize;
+        if (!NativeMethods.SetWindowPos(hWnd, IntPtr.Zero, to.X, to.Y, 0, 0, flags)) return false;
+
+        Thread.Sleep(80);
+        var landed = GetRect(hWnd);
+        if (landed is null) return false;
+        whereItLanded = landed;
+        return landed.X == to.X && landed.Y == to.Y;
+    }
+
     /// <summary>Physical pixels per logical pixel for the window's monitor (96 = 100%).</summary>
     public static double GetScaleFactor(IntPtr hWnd)
     {
@@ -268,6 +292,8 @@ public sealed record WindowRect(int X, int Y, int Width, int Height)
 {
     public int CenterX => X + Width / 2;
     public int CenterY => Y + Height / 2;
+    public int Right => X + Width;
+    public int Bottom => Y + Height;
 
     /// <summary>
     /// A point this fraction of the way across and down the rectangle, in screen pixels.
@@ -277,4 +303,16 @@ public sealed record WindowRect(int X, int Y, int Width, int Height)
     /// </summary>
     public (int Left, int Top) FractionPoint(double xFraction, double yFraction) =>
         (X + (int)(Width * xFraction), Y + (int)(Height * yFraction));
+
+    /// <summary>True when the screen point falls inside this rectangle.</summary>
+    public bool Contains(int x, int y) => x >= X && x < Right && y >= Y && y < Bottom;
+
+    /// <summary>
+    /// True when any part of the two rectangles covers the same pixels.
+    ///
+    /// Touching edges do not count: a window whose right edge is the other's left edge covers no
+    /// pixel of it, which is the answer a click needs.
+    /// </summary>
+    public bool IntersectsWith(WindowRect other) =>
+        X < other.Right && Right > other.X && Y < other.Bottom && Bottom > other.Y;
 }

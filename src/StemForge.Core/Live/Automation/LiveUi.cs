@@ -83,21 +83,34 @@ public static class LiveUi
         }
     }
 
-    public static IReadOnlyList<AutomationElement> Descendants(AutomationElement root, int max = 4000)
+    public static IReadOnlyList<AutomationElement> Descendants(AutomationElement root, int max = 4000) =>
+        Scan(root, max).Elements;
+
+    /// <summary>
+    /// A tree read, with the two things an empty result cannot tell you apart: could it not be read
+    /// at all, and was it read but stopped at the cap. Both look identical to "Live has nothing" in
+    /// a log line unless they are said out loud.
+    /// </summary>
+    public sealed record TreeRead(int TotalCount, bool Unreadable, bool Truncated);
+
+    public static (IReadOnlyList<AutomationElement> Elements, TreeRead Read) Scan(
+        AutomationElement root,
+        int max = 4000)
     {
         try
         {
             var all = root.FindAll(TreeScope.Descendants, Condition.TrueCondition);
-            var list = new List<AutomationElement>(Math.Min(all.Count, max));
-            for (var i = 0; i < all.Count && list.Count < max; i++)
+            var total = all.Count;
+            var list = new List<AutomationElement>(Math.Min(total, max));
+            for (var i = 0; i < total && list.Count < max; i++)
             {
                 list.Add(all[i]);
             }
-            return list;
+            return (list, new TreeRead(total, Unreadable: false, Truncated: total > max));
         }
         catch
         {
-            return Array.Empty<AutomationElement>();
+            return (Array.Empty<AutomationElement>(), new TreeRead(0, Unreadable: true, Truncated: false));
         }
     }
 
@@ -212,6 +225,171 @@ public static class LiveUi
         if (rest.IsEmpty) return true;
 
         return rest[0] == ',' && rest.Contains("in track".AsSpan(), StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// UIA's own identifier for an element, for a log line that can be pointed back at a tree.
+    /// A clip slot is not a window, so its native handle is 0 and would identify nothing.
+    /// </summary>
+    public static string Identity(AutomationElement element)
+    {
+        try
+        {
+            return string.Join("-", element.GetRuntimeId());
+        }
+        catch
+        {
+            return "unknown";
+        }
+    }
+
+    /// <summary>
+    /// The four different things "Live showed no such slot" can mean, kept apart because a person
+    /// reading the log can only act on one of them.
+    /// </summary>
+    public enum ClipOutcome { Found, RootMissing, TreeUnreadable, TreeTruncated, Absent }
+
+    /// <summary>
+    /// What one trip across Live's tree for a clip slot turned up, said in strings and numbers only:
+    /// the point is a log line that still means something after Live has been closed.
+    /// </summary>
+    public sealed class ClipLookup
+    {
+        public ClipOutcome Outcome { get; init; }
+        public AutomationElement? Slot { get; init; }
+        public int ElementCount { get; init; }
+        public int TotalCount { get; init; }
+        public string RootTitle { get; init; } = string.Empty;
+        public IntPtr RootHandle { get; init; }
+        public IReadOnlyList<string> NeighbourNames { get; init; } = Array.Empty<string>();
+
+        /// <summary>
+        /// The rectangle Live reported for the slot naming this clip, when the slot was found and
+        /// reported one. This is the only thing a coordinate clip click is allowed to be aimed at
+        /// without someone having written a fraction down; a miss leaves it null.
+        /// </summary>
+        public ClipGeometry? Geometry { get; init; }
+    }
+
+    private static ClipGeometry? GeometryOf(AutomationElement element, string name)
+    {
+        try
+        {
+            var box = element.Current.BoundingRectangle;
+            return ClipPoint.From(name, Identity(element), box.Left, box.Top, box.Width, box.Height);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Looks a clip slot up by name and reports why the answer is what it is. The caller already
+    /// knows the slot is missing; what it cannot know without this is whether Live's tree was
+    /// unreadable, truncated, or genuinely had nothing to match.
+    /// </summary>
+    public static ClipLookup LookupClipSlot(IntPtr mainWindow, string clipName, int max = 4000)
+    {
+        var root = FromHandle(mainWindow);
+        if (root is null)
+        {
+            return new ClipLookup { Outcome = ClipOutcome.RootMissing, RootHandle = mainWindow };
+        }
+
+        var title = Name(root);
+        var (elements, read) = Scan(root, max);
+
+        if (read.Unreadable)
+        {
+            return new ClipLookup
+            {
+                Outcome = ClipOutcome.TreeUnreadable,
+                RootTitle = title,
+                RootHandle = mainWindow,
+            };
+        }
+
+        foreach (var element in elements)
+        {
+            var name = Name(element);
+            if (!IsClipSlotName(name, clipName)) continue;
+
+            // Only an exact slot label gives the run a rectangle to click. A candidate picked by
+            // substring - "clip2, stopped, in track 1-Audio, scene 1" for a clip called "clip", or any
+            // other clip's slot at all - is a box Live did name, but not for this source, and clicking
+            // it selects that other clip. Live would then separate the wrong audio, which is a worse
+            // outcome than the refused click this fallback was written to escape.
+            return new ClipLookup
+            {
+                Outcome = ClipOutcome.Found,
+                Slot = element,
+                ElementCount = elements.Count,
+                TotalCount = read.TotalCount,
+                RootTitle = title,
+                RootHandle = mainWindow,
+                Geometry = GeometryOf(element, name),
+            };
+        }
+
+        var neighbours = elements
+            .Select(Name)
+            .Where(n => n.Contains(clipName, StringComparison.OrdinalIgnoreCase)
+                        && n.Length <= clipName.Length + 60)
+            .Distinct()
+            .Take(6)
+            .ToArray();
+
+        return new ClipLookup
+        {
+            Outcome = read.Truncated ? ClipOutcome.TreeTruncated : ClipOutcome.Absent,
+            ElementCount = elements.Count,
+            TotalCount = read.TotalCount,
+            RootTitle = title,
+            RootHandle = mainWindow,
+            NeighbourNames = neighbours,
+        };
+    }
+
+    /// <summary>
+    /// The miss as one sentence, opening with the words the docs and earlier logs already use so a
+    /// reader searching for a past run still finds it. Kept free of <see cref="AutomationElement"/>
+    /// so the five causes can be tested without a desktop.
+    /// </summary>
+    public static string DescribeClipMiss(ClipLookup lookup, string clipName)
+    {
+        var handle = $"0x{(long)lookup.RootHandle:x}";
+        var root = $"root '{lookup.RootTitle}' #{handle}";
+
+        var head = lookup.Outcome switch
+        {
+            ClipOutcome.RootMissing =>
+                $"the clip slot for '{clipName}' was not found through UI Automation (outcome=root-missing, " +
+                $"window #{handle} gave no automation root, so nothing could be read)",
+            ClipOutcome.TreeUnreadable =>
+                $"the clip slot for '{clipName}' was not found through UI Automation (outcome=tree-unreadable, " +
+                $"{root}, Live's tree could not be read at all - a modal dialog or a provider that " +
+                "stopped answering looks exactly like an empty session otherwise)",
+            ClipOutcome.TreeTruncated =>
+                $"the clip slot for '{clipName}' was not found through UI Automation (outcome=tree-truncated, " +
+                $"{root}, {lookup.ElementCount} of {lookup.TotalCount} elements read - the slot may sit past " +
+                "what this scan takes)",
+            ClipOutcome.Absent =>
+                $"the clip slot for '{clipName}' was not found through UI Automation (outcome=absent, " +
+                $"{root}, {lookup.ElementCount} elements read, none named like a slot for it)",
+            ClipOutcome.Found =>
+                $"the clip slot for '{clipName}' was not there the first time and is there now " +
+                $"(outcome=found-on-reread, {root}, named '{Name(lookup.Slot!)}') - the wait ended " +
+                "before the tree settled",
+            _ => $"the clip slot for '{clipName}' was not found through UI Automation (outcome=unknown)",
+        };
+
+        if (lookup.Outcome is ClipOutcome.RootMissing or ClipOutcome.TreeUnreadable or ClipOutcome.Found)
+            return head;
+
+        return lookup.NeighbourNames.Count == 0
+            ? head + $"; nothing in the tree contains '{clipName}' either."
+            : head + $"; what Live does name after it: [{string.Join(", ", lookup.NeighbourNames)}]";
     }
 
     /// <summary>
