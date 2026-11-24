@@ -235,13 +235,24 @@ public static class LiveOwnershipJournal
     /// the failed write itself caused. Refusing at the launch costs one job; assuming one leaks an
     /// unattributable Live per job, and no later run can account for any of them.
     ///
+    /// The bytes are staged at <c>{entry}.tmp</c> and moved onto the journal name rather than
+    /// written at it: an interrupted write at the final name destroys the provenance already
+    /// published there, and one unreadable record makes every Live on the machine
+    /// unattributable. A staged file sits outside the reader's glob, so the worst an
+    /// interrupted publication can leave is a stale file the next publication overwrites.
+    /// LiveOwnershipPublicationTests interrupts publication to prove which path was aimed at.
+    ///
+    /// <param name="publicationPoint">Called with the path these bytes are about to be written at, before any of
+    /// them is written; throwing from it aborts publication the way a process killed at
+    /// that instant would. The shipped callers pass nothing.</param>
+    ///
     /// <exception cref="LiveAutomationException">
     /// The entry could not be written, so the process this run launched is not attributable to it.
     /// Raised as <see cref="ErrorKind.LiveStartupFailed"/> - the launch happened but is unusable, and
     /// the batch pauses on it because the next job hits the same unwriteable journal.
     /// </exception>
     /// </summary>
-    public static LiveRunRecord Record(Process process, string exePath)
+    public static LiveRunRecord Record(Process process, string exePath, Action<string>? publicationPoint = null)
     {
         LiveRunRecord record;
         try
@@ -264,7 +275,11 @@ public static class LiveOwnershipJournal
         try
         {
             Directory.CreateDirectory(AppPaths.LiveRunsFolder);
-            File.WriteAllText(PathFor(record), JsonSerializer.Serialize(record));
+            var entry = PathFor(record);
+            var staged = entry + ".tmp";
+            publicationPoint?.Invoke(staged);
+            File.WriteAllText(staged, JsonSerializer.Serialize(record));
+            File.Move(staged, entry, overwrite: true);
             return record;
         }
         catch (Exception ex)

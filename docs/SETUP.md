@@ -206,7 +206,9 @@ the delete itself fails, which is also the case that reports `Output folder is n
 `R\live-runs\<run-id>-<pid>.json` — the provenance record of each Live a run launched, which is what
 tells a later run whose session it is — is written at launch and deleted once the process it names is
 gone; a run only ever deletes its own entries, and the first prune also deletes the single
-`live-launched.json` an older build overwrote each launch.
+`live-launched.json` an older build overwrote each launch. Each record is staged at
+`<run-id>-<pid>.json.tmp` and renamed onto the name above, so an interrupted launch can leave one
+`.tmp` in that folder: nothing reads it, and the next publication for that launch overwrites it.
 
 **Written and deliberately kept.** The per-track output folder and its `autostem.manifest.json`,
 plus any `(partial)`, `(partial 2)`, … result folder the uniquifier had to use. `R\recovered\` holds

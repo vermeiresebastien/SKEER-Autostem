@@ -276,6 +276,15 @@ can reach a Live this run did not start — and a successful save is never what 
 A process being named `Ableton Live*` establishes nothing; the marker-in-the-title test
 `LiveWindowChoice` uses answers *which of our own windows* to build on, not whose Live this is.
 
+Publication is staged and moved, never written in place: `Record` puts the bytes at
+`<run-id>-<pid>.json.tmp` and renames them onto the journal name. A write that truncates the final
+name destroys the provenance already there whenever the process dies before the close, and one
+unreadable record is not a local failure - `Entries` counts it and `Resolve` then answers `Unknown`
+for every Live on the machine, including the one this run is driving. A staged file sits outside the
+reader's glob, so the worst an interrupted publication can leave is a `.tmp` the next publication for
+that launch overwrites. `LiveOwnershipPublicationTests` proves which path the bytes were aimed at by
+interrupting publication at it; the shipped callers never pass that seam.
+
 What the census itself was able to see is now part of the same gate. `LiveProcessWindows.Census`
 returns a `LiveProcessCensus`: the Live processes it named, the pids that were in the snapshot, were
 still running and would not give up a name, and the error if `Process.GetProcesses()` threw.

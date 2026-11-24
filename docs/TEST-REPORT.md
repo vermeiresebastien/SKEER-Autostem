@@ -354,6 +354,28 @@ to confirm nothing is written outside the test workspace.
 
 ---
 
+Task 11.3 - journal publication - has a red log, and the red is behavioural, not a missing symbol.
+`Record` published with `File.WriteAllText` at the journal name, which truncates whatever is already
+there before any of the new bytes go. The case launches a real process (`FakeLiveProcess`), publishes
+a record, then re-publishes with an interruption that writes a torn JSON prefix at whichever path the
+run was about to write at and dies there. At the journal name the published provenance is destroyed
+(`Expected: {"RunId":"5da2...` against `Actual: {"RunId":""`); aimed at a staged name it cannot be
+reached and `Resolve` still answers `ThisRun`. Three of the four cases were green before the decision
+and say so where they are written: one is the rule that a `.tmp` beside the journal is not counted,
+which is what makes staging safe to add, and one is a post-condition that only becomes load-bearing
+once a staged file exists.
+
+Red `D:\out\autostem-41-evidence\journal-publication-20261124-a\red-focused.log`, focused green `D:\out\autostem-41-evidence\journal-publication-20261124-a\green-focused.log`, ownership family 48/48
+`D:\out\autostem-41-evidence\journal-publication-20261124-a\green-ownership.log`.
+
+`dotnet test tests/StemForge.Tests -c Release` -> **588 tests, 588 passed, 0 failed** (2026-11-24, 58 s)
+and **599, 599 passed** with `-p:SkeerTestHooks=true` (2026-11-24, 1 m 18 s):
+`D:\out\autostem-41-evidence\journal-publication-20261124-a\green-full-normal.log`, `D:\out\autostem-41-evidence\journal-publication-20261124-a\green-full-hooks.log`. `src/StemForge.App` built with 0
+warnings (`D:\out\autostem-41-evidence\journal-publication-20261124-a\build-app.log`). The seam is an ordinary optional collaborator parameter - no `#if`,
+nothing reachable from ui-profile.json or settings.json - and `TestHookBinaryBoundaryTests` stayed green
+in both arms, so the release binary still carries no hook names.
+
+
 ## 6. Benchmarks
 
 ### What the harness does
