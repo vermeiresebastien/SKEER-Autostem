@@ -253,7 +253,14 @@ public static class LiveOwnershipJournal
     private static string PathFor(LiveRunRecord record) =>
         Path.Combine(AppPaths.LiveRunsFolder, $"{record.RunId}-{record.ProcessId}.json");
 
-    /// <summary>Drops this run's entries, once the processes they name are gone.</summary>
+    /// <summary>
+    /// Drop every entry this run wrote, with no check that the processes they name have stopped.
+    /// That is what makes it unsafe as cleanup: an entry deleted here while its Live is still
+    /// running leaves that session unattributable, and <see cref="Resolve"/> then answers
+    /// `UserOwned` for a process this run did start. <see cref="Prune"/> is the form a caller
+    /// wants, because it deletes only entries whose process is gone. No product path calls this;
+    /// it stays for a caller that is finished with provenance it has already retired by other means.
+    /// </summary>
     public static void Retire() => Retire(CurrentRunId);
 
     public static void Retire(string runId)
