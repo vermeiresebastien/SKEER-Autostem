@@ -236,6 +236,21 @@ press Run, and accept the run-conditions prompt.
 
 ## 5. Automated test coverage
 
+`dotnet test tests/StemForge.Tests -c Release` -> **584 tests, 584 passed, 0 failed** (2026-11-24, 1 m 6 s),
+and **595, 595 passed** with `-p:SkeerTestHooks=true` (2026-11-24, 1 m 4 s). The two added cases are
+`TestHookBinaryBoundaryTests`, one file compiled twice on purpose: in a hooks build it asserts that
+reading the bytes of `StemForge.Core.dll` really finds `STEMFORGE_OCCLUSION_STAGING` and
+`STEMFORGE_CONTROLLED_OCCLUSION_FAILURE`, and in a normal build it asserts they are not in there. The hooks
+arm is what buys the normal arm - a scan that could not see a hook would report every hook absent, and that
+is the reading the promise at `OcclusionStaging.cs:17` ("a release binary holds none of this file - not the
+code, not the name of the variable, not the value it looks for") had been resting on with nothing checking
+it. Each arm also carries a string it knows the opposite about, so an empty read fails rather than passing:
+`inaccessible-identity` must be visible and `SKEER-NOT-A-HOOK-NAME` must not.
+
+There was no red run for this item and there cannot be one: the gate did not exist, so the claim it now
+holds was unverifiable rather than false. The positive-control arm is the substitute, and it is what a
+later regression would trip. Both arms: `D:\out\autostem-41-evidence\hook-binary-boundary-20261124-a\arm-normal.log`, `D:\out\autostem-41-evidence\hook-binary-boundary-20261124-a\arm-hooks.log`.
+
 `dotnet test tests/StemForge.Tests -c Release` -> **582 tests, 582 passed, 0 failed** (2026-11-24, 1 m 7 s),
 and **593, 593 passed** with `-p:SkeerTestHooks=true` (2026-11-24, 1 m 4 s). Seven of the 582 are the new
 `LiveProcessCensusTests`, counted from a focused run: a census that could not name a running process is

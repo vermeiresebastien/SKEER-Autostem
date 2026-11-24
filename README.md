@@ -326,7 +326,7 @@ src/StemForge.App      WPF desktop app (the product)
 src/StemForge.App/Theme  the SKEER token set, defined once
 tools/StemForge.Cli    headless companion + UI Automation diagnostics (autostem.exe)
 tools/capture-window.ps1  PrintWindow screenshot tool used for the shots above
-tests/StemForge.Tests  582 automated tests in a normal Release build, 593 with the test hooks
+tests/StemForge.Tests  584 automated tests in a normal Release build, 595 with the test hooks
                        compiled in (measured 2026-11-24; docs/TEST-REPORT.md §5 records each run)
 docs/SETUP.md          setup guide, overnight operation, the constraints
 docs/LIVE-AUTOMATION.md how the Live automation works, and what it depends on

@@ -19,6 +19,9 @@
     (`dotnet build -p:SkeerTestHooks=true`). A normal Release or Debug build does not contain the code
     at all, so no configuration a person can write - not ui-profile.json, not settings.json - can
     reach it, and there is nothing for an accidental setting to turn on.
+    This is not left as a claim. TestHookBinaryBoundaryTests reads the compiled assembly and, in a
+    hooks build, first proves that the scan really sees the hook's environment names - which is what
+    makes the normal build's verdict that they are absent worth anything.
   -->
   <PropertyGroup Condition="'$(SkeerTestHooks)' == 'true'">
     <DefineConstants>$(DefineConstants);STEMFORGE_TEST_HOOKS</DefineConstants>
