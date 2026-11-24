@@ -121,6 +121,9 @@ public sealed class LiveAutomationRunner : ISeparator
             Report(request, JobStage.LaunchingLive);
             process = LaunchLive(request.Install.ExePath, projectPath);
             _log.Info($"launched Live (pid {process.Id})", request.Job);
+
+            // Not bookkeeping: nothing may be sent to this window until the run can prove the
+            // process is the one it started, and a launch that cannot be proved stops here.
             LiveOwnershipJournal.Record(process, request.Install.ExePath);
 
             Report(request, JobStage.WaitingForLive);

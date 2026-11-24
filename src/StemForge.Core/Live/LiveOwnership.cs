@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
+using StemForge.Core.Models;
 using StemForge.Core.Support;
 
 namespace StemForge.Core.Live;
@@ -224,31 +225,60 @@ public static class LiveOwnershipJournal
     }
 
     /// <summary>
-    /// Record that <see cref="CurrentRunId"/> started <paramref name="process"/>. Returns null if the
-    /// provenance could not be written: a launch that happened but cannot be attributed must not fail
-    /// the run that made it, and a later run reading an empty journal refuses instead of assuming.
+    /// Record that <see cref="CurrentRunId"/> started <paramref name="process"/>.
+    ///
+    /// A launch whose provenance could not be published stops the run, because provenance is the
+    /// only thing that makes a Live safe to drive. Returning null here and letting the run continue
+    /// was the old contract, and what it actually produced was a run typing into a session its own
+    /// model had just called somebody else's, a cleanup that then refused to close the Live this run
+    /// had started, and an operator told that this run had not started it - a claim about an absence
+    /// the failed write itself caused. Refusing at the launch costs one job; assuming one leaks an
+    /// unattributable Live per job, and no later run can account for any of them.
+    ///
+    /// <exception cref="LiveAutomationException">
+    /// The entry could not be written, so the process this run launched is not attributable to it.
+    /// Raised as <see cref="ErrorKind.LiveStartupFailed"/> - the launch happened but is unusable, and
+    /// the batch pauses on it because the next job hits the same unwriteable journal.
+    /// </exception>
     /// </summary>
-    public static LiveRunRecord? Record(Process process, string exePath)
+    public static LiveRunRecord Record(Process process, string exePath)
     {
+        LiveRunRecord record;
         try
         {
-            var record = new LiveRunRecord(
+            record = new LiveRunRecord(
                 CurrentRunId,
                 process.Id,
                 process.StartTime.ToUniversalTime().Ticks,
                 exePath,
                 AppPaths.Root,
                 DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture));
+        }
+        catch (Exception ex)
+        {
+            // An identity this run cannot read is an identity it cannot publish, and the start time
+            // is the field that makes a recycled pid fail instead of inheriting a claim.
+            throw CannotAttribute(process, ex, "the identity of the process it launched could not be read");
+        }
 
+        try
+        {
             Directory.CreateDirectory(AppPaths.LiveRunsFolder);
             File.WriteAllText(PathFor(record), JsonSerializer.Serialize(record));
             return record;
         }
-        catch
+        catch (Exception ex)
         {
-            return null;
+            throw CannotAttribute(
+                process, ex, $"the provenance folder {AppPaths.LiveRunsFolder} did not accept the write");
         }
     }
+
+    private static LiveAutomationException CannotAttribute(Process process, Exception cause, string what) =>
+        new(ErrorKind.LiveStartupFailed,
+            $"autoSTEM could not record that it started Ableton Live (pid {process.Id}), so it cannot " +
+            $"treat that session as its own and will not touch it: {what} " +
+            $"({cause.GetType().Name}: {cause.Message}).");
 
     private static string PathFor(LiveRunRecord record) =>
         Path.Combine(AppPaths.LiveRunsFolder, $"{record.RunId}-{record.ProcessId}.json");

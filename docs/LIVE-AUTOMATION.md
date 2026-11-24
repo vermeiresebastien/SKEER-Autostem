@@ -265,6 +265,11 @@ record names that pid and that record still matches the live process on pid, sta
 executable and a Live-shaped process name. A pid reused by a different process, an executable
 that is not the one launched, a module path that cannot be read, two records claiming one pid,
 a record that will not parse, or no record at all resolves to something that is not `ThisRun`.
+The record is written before the run touches the window, and a launch whose record could not be
+written stops there: `LiveOwnershipJournal.Record` fails the job with `LiveStartupFailed` rather
+than returning quietly, because a Live this run started but cannot attribute is exactly the session
+the model would then refuse to drive, close, or name — and the batch pauses on it, since the next
+track would leak a second one. (`LiveAutomationRunner` used to drop that failure on the floor.)
 That single answer is the gate (`LiveSessionTakeover.CloseSessionAsync`): anything but `ThisRun`
 returns before the window is waited for, so no activation, keystroke, close request or terminate
 can reach a Live this run did not start — and a successful save is never what authorises a close.

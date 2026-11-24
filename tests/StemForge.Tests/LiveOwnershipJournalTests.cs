@@ -1,5 +1,6 @@
 using System.Text.Json;
 using StemForge.Core.Live;
+using StemForge.Core.Models;
 using StemForge.Core.Support;
 using Xunit;
 
@@ -248,5 +249,46 @@ public sealed class LiveOwnershipJournalTests
         Assert.Equal(LiveOwnershipJournal.CurrentRunId, LiveOwnershipJournal.CurrentRunId);
         Assert.Equal(32, LiveOwnershipJournal.CurrentRunId.Length);
         Assert.DoesNotContain('-', LiveOwnershipJournal.CurrentRunId);
+    }
+
+    /// <summary>
+    /// A launch that cannot be recorded has to stop the run, because "I started it" is the only
+    /// thing that makes a Live safe to drive - and after a silent failure the run keeps typing into
+    /// a session its own model has just decided belongs to somebody else.
+    ///
+    /// What was measured before this test existed: <c>Record</c> returned null, the runner dropped
+    /// the value, the Live stayed drivable for the whole job, the run's own cleanup then refused to
+    /// close it, and the operator was told this run had not started it. A record the journal cannot
+    /// publish is not a launch that happened quietly; it is a launch nobody can account for, and the
+    /// batch has to pause because the next job would leak a second one.
+    /// </summary>
+    [Fact]
+    public void AFailedProvenanceWriteStopsTheRunInsteadOfLeavingItToDriveWhatItCannotName()
+    {
+        using var workspace = new TempWorkspace();
+        Directory.CreateDirectory(AppPaths.Root);
+
+        // The way a locked or replaced data-root subtree actually presents: the path the entries
+        // live under exists as something that is not a directory, so nothing can be created in it.
+        File.WriteAllText(AppPaths.LiveRunsFolder, "this is where the journal should be");
+
+        using var live = new FakeLiveProcess(LiveName);
+
+        var failure = Assert.ThrowsAny<Exception>(
+            () => LiveOwnershipJournal.Record(live.Process, live.ExePath));
+
+        // Internal to Core, so it is named rather than typed: making it public to suit the test
+        // would widen the shipping API for a failure nothing outside the engine is allowed to see.
+        Assert.Equal("LiveAutomationException", failure.GetType().Name);
+        Assert.Equal(
+            ErrorKind.LiveStartupFailed,
+            // The kind is not decoration - it is what decides whether the batch pauses, so the
+            // test pins it through the property rather than trusting a substring of the sentence.
+            (ErrorKind)failure.GetType().GetProperty("Kind")!.GetValue(failure)!);
+        Assert.Contains("record", failure.Message, StringComparison.OrdinalIgnoreCase);
+
+        // Nothing was published, and the process this run launched is not attributable to it.
+        Assert.Empty(LiveOwnershipJournal.Entries().Records);
+        Assert.NotEqual(LiveOwnership.ThisRun, LiveOwnershipJournal.Resolve(live.Pid));
     }
 }
