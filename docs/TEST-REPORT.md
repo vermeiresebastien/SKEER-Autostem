@@ -427,9 +427,46 @@ the one from 2026-11-23:
   `UseShellExecute=false` and reads `ExitCode` off the held handle, which is the defect the original V4
   wrapper had.
 
+**The mutation pack of record is `D:\out\autostem-41-evidence\mutation\20261124T021920-44652`.** All
+seven arms carry `verdict=PROVED`, each naming the assertion it reddens
+(`TakeoverCensusIncludesCaptionlessWindows`, `TwoEqualLengthMainTitlesTieAndPickNothing`,
+`AnUnreadableOrTruncatedUiaTreeIsAmbiguousRatherThanSafe`,
+`ASavedSessionWithAnUnresolvedDialogKeepsSavedAndRefuses`,
+`AReusedMainHandleCannotReceiveCloseOrTermination`,
+`ACaptionlessWindowFromAnotherProcessIsNotAttributedToThisSession`, and
+`TheUnresolvedDialogReasonSurvivesWithSaveStateSaved` together with
+`TheAmbiguousDialogReasonSurvivesWithSaveStateSaved`), each with `restore=True` and `greenExit=0`, and
+the pack closes with `SOURCES-BYTE-IDENTICAL=True` against three baseline SHA-256 values. The two earlier
+packs under the same root are superseded attempts and were kept rather than deleted: in
+`…T020502-4388` six arms read `INFRASTRUCTURE` and one `NOT FALSIFIED`, and in `…T021602-47472` all seven
+read `RESTORE NOT GREEN`. Those verdicts were artifacts of a harness and a tree that were still being
+built, not findings about the code, and the third pack supersedes them on the same seven mutations. Of
+the three baselined files, `TakeoverWindowSafety.cs` and `LiveTakeoverWindowObserver.cs` still hash to
+the pack's baseline bytes on `main`; `LiveSessionTakeover.cs` no longer does, because `b408443` and
+`cc84a40` changed it deliberately after the pack ran - that difference is committed evolution, not an
+unrestored mutation.
+
+**Two one-off failures in `LiveOwnershipJournalTests` are on record for 2026-11-24 and neither is
+attributed to a defect.** `ARecordNamesTheRunTheProcessAndTheExecutableThatWereLaunched` failed at
+02:25Z with `Expected: ThisRun / Actual: Unknown`, and
+`ARecordForAProcessThatHasExitedIsNoLongerLive` failed at 02:34Z. The first sweep records its own tree -
+`branch-head=main 1c09c82`, `GIT-STATUS lines=51` - so it certified the pre-#41 work in progress, not a
+commit, and the second sits in the same window minutes before `b408443`; the `RESTORE NOT GREEN` pack
+above is the same twenty minutes. Three back-to-back full-suite runs taken between 02:38Z and 02:40Z were
+566/566, so neither test reproduced. Every full normal-Release leg taken against a committed tree after
+them passed, and re-probing both journal classes on `5131153` at 06:22Z returned 17/17 with 0 skipped in
+1 s (`verification\20261124T043938Z-371244\step9-journal-probe.log`). What is still owed here is only
+that these two reds were never root-caused. If either reappears on a committed tree it is a live defect
+in ownership-journal visibility and must be taken as its own item - it is not the closed cold-suite
+save-dialog flake, whose symptom was a different class.
+
 What this does not cover is the harness's `-Live` mode. The legs that need a real Ableton session remain
-open, and they are blocked by the product's own ownership rules rather than by caution - see §4 and the
-outstanding rows in §5.
+open, and they are no longer blocked by ownership: measured again at 06:20Z there is no `Ableton Live*`
+process on this machine and `%LOCALAPPDATA%\SkeerAutoSTEM\live-runs\` does not exist. What blocks them
+is named rather than cautionary - the V1-V7 real-Live validation waits on the owner's approval gate, the
+probe legs need new bytes installed and Live restarted which §4 puts outside a code lane, and a run of
+our own would place windows on a desktop that may be in use and take the SSL 2 ASIO device, which serves
+one client. See §4 and the outstanding rows in §5.
 
 ## 6. Benchmarks
 
