@@ -18,7 +18,7 @@ namespace StemForge.Cli;
 ///
 ///   stemforge locate
 ///   stemforge prepare &lt;source&gt; [--work DIR]
-///   stemforge run &lt;source...&gt; --dest DIR [--stems all|drums|vocals,drums] [--mode speed|quality] [--simulate]
+    ///   stemforge run &lt;source...&gt; --dest DIR [--stems all|drums|vocals,drums] [--mode speed|quality] [--simulate] [--engine live|local|cloud]
 ///   stemforge verify &lt;resultFolder&gt;
 /// </summary>
 internal static class Program
@@ -61,7 +61,7 @@ internal static class Program
               enqueue <path...> --dest DIR            add files or folders to the saved queue without running
                               [--stems all|drums|vocals,drums] [--mode speed|quality]
               run <source...> --dest DIR [options]    separate files (options: --stems, --mode,
-                                                      --simulate, --engine live, --work)
+                                                              --simulate, --engine live|local|cloud)
               verify <resultFolder>                   re-verify a published result folder
               bench <short> <longer> --dest DIR [--simulate]
                                                       compare All vs Drums Only in both modes
@@ -104,10 +104,18 @@ internal static class Program
 
     private static int Prepare(string[] args)
     {
-        var source = args.FirstOrDefault(a => !a.StartsWith("--"));
+        var cli = CliArguments.For(args);
+
+        // The option is taken before the positional. The working folder named after
+        // --work used to be the first token that did not start with "--", so it was read as
+        // the source file and the real file was never offered to anything.
+        var workOption = cli.Value("--work");
+        var source = cli.Positionals().FirstOrDefault();
+        cli.RejectUnconsumedSwitches("prepare");
+
         if (source is null || !File.Exists(source)) { Console.Error.WriteLine("error: source file not found"); return 1; }
 
-        var work = Option(args, "--work") ?? Path.Combine(
+        var work = workOption ?? Path.Combine(
             Path.GetTempPath(), "SkeerAutoSTEMWork", Path.GetFileNameWithoutExtension(source));
 
         var install = LiveLocator.Locate();
@@ -132,19 +140,29 @@ internal static class Program
 
     private static async Task<int> RunAsync(string[] args)
     {
-        var destination = Option(args, "--dest");
+        var cli = CliArguments.For(args);
+        var destination = cli.Value("--dest");
+        var simulate = cli.Flag("--simulate");
+        var stemsOption = cli.Value("--stems");
+        var modeOption = cli.Value("--mode");
+        var engineOption = cli.Value("--engine");
+        var sources = cli.Positionals().ToArray();
+
+        // An input this command cannot name is refused before a queue is written, a folder
+        // is opened or Live is started: --dst=D:\out used to run the whole batch into the
+        // destination the settings remembered, next to results the operator went to look for
+        // somewhere else.
+        cli.RejectUnconsumedSwitches("run");
+
         if (string.IsNullOrWhiteSpace(destination))
         {
             Console.Error.WriteLine("error: --dest is required");
             return 1;
         }
-
-        var sources = args.Where(a => !a.StartsWith("--") && a != destination).ToArray();
         if (sources.Length == 0) { Console.Error.WriteLine("error: no source files given"); return 1; }
 
-        var simulate = args.Contains("--simulate");
-        var stems = ParseStems(Option(args, "--stems") ?? "all");
-        var mode = (Option(args, "--mode") ?? "speed").StartsWith("qual", StringComparison.OrdinalIgnoreCase)
+        var stems = ParseStems(stemsOption ?? "all");
+        var mode = (modeOption ?? "speed").StartsWith("qual", StringComparison.OrdinalIgnoreCase)
             ? ProcessingMode.HighQuality
             : ProcessingMode.HighSpeed;
 
@@ -184,7 +202,7 @@ internal static class Program
         Console.WriteLine($"log    : {log.FilePath}");
         Console.WriteLine();
 
-        var engine = Engine(settings, log, args);
+        var engine = Engine(settings, log, engineOption, simulate);
 
         var runner = new BatchRunner(engine);
         var context = new BatchContext
@@ -235,19 +253,23 @@ internal static class Program
     /// </summary>
     private static int Enqueue(string[] args)
     {
-        var destination = Option(args, "--dest");
+        var cli = CliArguments.For(args);
+        var destination = cli.Value("--dest");
+        var stemsOption = cli.Value("--stems");
+        var modeOption = cli.Value("--mode");
+        var inputs = cli.Positionals().ToArray();
+        cli.RejectUnconsumedSwitches("enqueue");
+
         if (string.IsNullOrWhiteSpace(destination))
         {
             Console.Error.WriteLine("usage: autostem enqueue <path...> --dest DIR [--stems all|drums|...] [--mode speed|quality]");
             return 1;
         }
-
-        var inputs = args.Where(a => !a.StartsWith("--") && a != destination).ToArray();
         if (inputs.Length == 0) { Console.Error.WriteLine("error: no inputs given"); return 1; }
 
         var profile = new JobProfile(
-            ParseStems(Option(args, "--stems") ?? "all"),
-            (Option(args, "--mode") ?? "speed").StartsWith("qual", StringComparison.OrdinalIgnoreCase)
+            ParseStems(stemsOption ?? "all"),
+            (modeOption ?? "speed").StartsWith("qual", StringComparison.OrdinalIgnoreCase)
                 ? ProcessingMode.HighQuality
                 : ProcessingMode.HighSpeed);
 
@@ -279,7 +301,9 @@ internal static class Program
 
     private static int Verify(string[] args)
     {
-        var folder = args.FirstOrDefault();
+        var cli = CliArguments.For(args);
+        var folder = cli.Positionals().FirstOrDefault();
+        cli.RejectUnconsumedSwitches("verify");
         if (folder is null || !Directory.Exists(folder)) { Console.Error.WriteLine("error: result folder not found"); return 1; }
 
         var manifest = StemForge.Core.Publish.ManifestStore.Read(folder);
@@ -315,9 +339,12 @@ internal static class Program
     /// </summary>
     private static async Task<int> BenchAsync(string[] args)
     {
-        var destination = Option(args, "--dest");
-        var simulate = args.Contains("--simulate");
-        var files = args.Where(a => !a.StartsWith("--") && a != destination).ToArray();
+        var cli = CliArguments.For(args);
+        var destination = cli.Value("--dest");
+        var simulate = cli.Flag("--simulate");
+        var engineOption = cli.Value("--engine");
+        var files = cli.Positionals().ToArray();
+        cli.RejectUnconsumedSwitches("bench");
 
         if (string.IsNullOrWhiteSpace(destination) || files.Length == 0)
         {
@@ -375,7 +402,7 @@ internal static class Program
                     return 6;
                 }
 
-                var engine = Engine(settings, log, args);
+        var engine = Engine(settings, log, engineOption, simulate);
                 var context = new BatchContext
                 {
                     Settings = settings,
@@ -437,8 +464,10 @@ internal static class Program
     /// </summary>
     private static int UiaInvoke(string[] args)
     {
-        var windowText = Option(args, "--window") ?? "Skeer autoSTEM";
-        var buttonText = Option(args, "--button");
+        var cli = CliArguments.For(args);
+        var windowText = cli.Value("--window") ?? "Skeer autoSTEM";
+        var buttonText = cli.Value("--button");
+        cli.RejectUnconsumedSwitches("uia-invoke");
         if (string.IsNullOrWhiteSpace(buttonText))
         {
             Console.Error.WriteLine("usage: autostem uia-invoke --button TEXT [--window TEXT]");
@@ -478,8 +507,12 @@ internal static class Program
 
     private static int DumpUi(string[] args)
     {
-        var title = Option(args, "--window") ?? "Ableton";
-        var depth = int.TryParse(Option(args, "--depth"), out var d) ? d : 6;
+        var cli = CliArguments.For(args);
+        var title = cli.Value("--window") ?? "Ableton";
+        var depthToken = cli.Value("--depth");
+        var menu = cli.Value("--open-menu");
+        var depth = int.TryParse(depthToken, out var d) ? d : 6;
+        cli.RejectUnconsumedSwitches("dump-ui");
 
         var windows = StemForge.Core.Live.Automation.WindowSearch.FindByTitle(title);
         if (windows.Count == 0)
@@ -512,7 +545,6 @@ internal static class Program
                          .OtherVisibleWindows(window.ProcessId, window.Handle))
                 Console.WriteLine($"  '{other.Title}'");
 
-            var menu = Option(args, "--open-menu");
             if (menu is not null)
             {
                 Console.WriteLine($"--- opening menu '{menu}' ---");
@@ -573,9 +605,13 @@ internal static class Program
     /// </summary>
     private static int ClickProbe(string[] args)
     {
-        var windowText = Option(args, "--window") ?? "Ableton";
-        var target = Option(args, "--name");
-        var mode = (Option(args, "--mode") ?? "post").ToLowerInvariant();
+        var cli = CliArguments.For(args);
+        var windowText = cli.Value("--window") ?? "Ableton";
+        var target = cli.Value("--name");
+        var mode = (cli.Value("--mode") ?? "post").ToLowerInvariant();
+        var activate = cli.Flag("--activate");
+        var close = cli.Flag("--close");
+        cli.RejectUnconsumedSwitches("click-probe");
         if (string.IsNullOrWhiteSpace(target))
         {
             Console.Error.WriteLine("usage: autostem click-probe --name TEXT [--window TEXT] [--mode post|real|invoke] [--close]");
@@ -620,7 +656,7 @@ internal static class Program
 
         if (point is null) { Console.Error.WriteLine("error: element has no clickable point"); return 2; }
 
-        if (HasFlag(args, "--activate"))
+        if (activate)
             Console.WriteLine($"Activate = {StemForge.Core.Live.Automation.WindowControl.Activate(host)}");
 
         var done = mode switch
@@ -641,7 +677,7 @@ internal static class Program
             foreach (var w in StemForge.Core.Live.Automation.LiveProcessWindows.ForProcess(window.ProcessId))
                 Console.WriteLine($"  {w}");
 
-        if (HasFlag(args, "--close"))
+        if (close)
             Console.WriteLine($"Escape posted = {PostedInput.Escape(host)}");
 
         return done ? 0 : 2;
@@ -664,10 +700,10 @@ internal static class Program
     /// The engine for this command: --engine wins over what the settings remember, and
     /// --simulate replaces whatever was chosen with the test double.
     /// </summary>
-    private static ISeparator Engine(AppSettings settings, RunLog log, string[] args)
+        private static ISeparator Engine(AppSettings settings, RunLog log, string? engineOption, bool simulate)
     {
-        var kind = ParseEngine(Option(args, "--engine")) ?? settings.Engine;
-        return SeparatorFactory.CreateForRun(kind, log, args.Contains("--simulate"));
+        var kind = ParseEngine(engineOption) ?? settings.Engine;
+        return SeparatorFactory.CreateForRun(kind, log, simulate);
     }
 
     private static EngineKind? ParseEngine(string? value) => value?.ToLowerInvariant() switch
@@ -679,34 +715,6 @@ internal static class Program
         _ => throw new ArgumentException($"unknown engine '{value}' (live, local, cloud)"),
     };
 
-    /// <summary>
-    /// The value after <paramref name="name"/>.
-    ///
-    /// A name with nothing after it used to read as "not given", which is how a probe run as
-    /// <c>--mode post --close</c> reported a clean result having closed nothing and taken no
-    /// screenshot of the aftermath. These probes get cited as evidence, so an argument that cannot
-    /// be honoured is an error rather than a default.
-    /// </summary>
-    private static string? Option(string[] args, string name)
-    {
-        var index = Array.IndexOf(args, name);
-        if (index < 0) return null;
-
-        if (index + 1 >= args.Length || args[index + 1].StartsWith("--", StringComparison.Ordinal))
-            throw new ArgumentException(
-                index + 1 >= args.Length
-                    ? $"'{name}' needs a value, and it was the last argument"
-                    : $"'{name}' needs a value, not another switch ('{args[index + 1]}')");
-
-        return args[index + 1];
-    }
-
-    /// <summary>
-    /// A switch that takes no value. Kept apart from <see cref="Option"/> on purpose: reading a
-    /// switch through the value accessor is what made a trailing one invisible, because the token
-    /// after it belongs to something else or to nothing.
-    /// </summary>
-    private static bool HasFlag(string[] args, string name) => args.Contains(name);
 
     private static Stems ParseStems(string value)
     {

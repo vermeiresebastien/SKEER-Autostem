@@ -236,6 +236,15 @@ press Run, and accept the run-conditions prompt.
 
 ## 5. Automated test coverage
 
+`dotnet test tests/StemForge.Tests -c Release` -> **575 tests, 575 passed, 0 failed** (2026-11-24, 52 s),
+and **586, 586 passed** with `-p:SkeerTestHooks=true` (2026-11-24, 1 m 11 s). Eleven is the hook-only set,
+the same eleven the 567/578 pair on this date carried. Eight of the 575 are the new `CliOptionParsingTests`,
+counted from a focused run rather than by subtracting one total from another: the `--name=value` form, an
+option value that is not a source file, a flag asked for as if it took a value, an unread switch refused by
+name, an unread flag, one option named twice with two different values, the same value twice, and
+`run --work` refused because only `prepare` reads it. Both figures describe the tree as committed; the gap
+down to the run below is deliberately not decomposed.
+
 `dotnet test tests/StemForge.Tests -c Release` → **526 tests, 526 passed, 0 failed**
 (2026-11-23, 20 s). Thirty-nine of them are the two files the ownership correction added — 27 in
 `LiveOwnershipGateTests` (what a run may and may not do to a Live it did not start) and 12 in

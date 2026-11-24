@@ -286,7 +286,7 @@ autostem locate                                  # list detected Live installs, 
 autostem prepare "track.wav" --work D:\work      # build the working Live Set for a file and print its path
 autostem enqueue "album" --dest D:\out           # fill the saved queue without running
                [--stems all|drums|vocals,drums] [--mode speed|quality]
-autostem run "track.wav" --dest D:\out           # separate files (--stems, --mode, --simulate, --engine, --work)
+autostem run "track.wav" --dest D:\out           # separate files (--stems, --mode, --simulate, --engine)
 autostem run "loop.wav"  --dest D:\out --simulate # no Ableton required
 autostem verify "D:\out\Track"                   # re-verify a published result folder
 autostem bench short.wav longer.wav --dest D:\bench # All vs Drums Only, both modes
@@ -296,6 +296,12 @@ autostem uia-invoke --button TEXT [--window TEXT] # press one element through UI
 autostem click-probe --name TEXT [--mode post|send|real|invoke]
                                                  # press one element and print the menus it owns before and after
 ```
+
+Every switch a command is handed has to be a switch that command reads. `--dst` for `--dest`, a
+`--simluate` typo, or the `--work` folder that only `prepare` implements is named on stderr and the
+command stops before a queue is written, a folder is created or Ableton Live is started. A switch that
+was passed on without effect was indistinguishable from one that was honoured, and `--dst` meant a
+batch separated into the destination the settings remembered while the operator looked somewhere else.
 
 `dump-ui`, `uia-invoke` and `click-probe` are also how this repo's automation is debugged: they read
 and press Live's real tree instead of trusting a pattern that reports success while doing nothing.
@@ -320,7 +326,7 @@ src/StemForge.App      WPF desktop app (the product)
 src/StemForge.App/Theme  the SKEER token set, defined once
 tools/StemForge.Cli    headless companion + UI Automation diagnostics (autostem.exe)
 tools/capture-window.ps1  PrintWindow screenshot tool used for the shots above
-tests/StemForge.Tests  567 automated tests in a normal Release build, 578 with the test hooks
+tests/StemForge.Tests  575 automated tests in a normal Release build, 586 with the test hooks
                        compiled in (measured 2026-11-24; docs/TEST-REPORT.md §5 records each run)
 docs/SETUP.md          setup guide, overnight operation, the constraints
 docs/LIVE-AUTOMATION.md how the Live automation works, and what it depends on

@@ -32,6 +32,13 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\StemForge.Core\StemForge.Core.csproj" />
+    <!--
+      The CLI is referenced so the option parser can be tested the way every other product rule in
+      this repo is tested: against the code that runs, not against a copy of it. autostem's own
+      verbs are not driven from here - several of them start Ableton Live, and a test that launched
+      a DAW would need the ownership preflight a process spawn cannot fake.
+    -->
+    <ProjectReference Include="..\..\tools\StemForge.Cli\StemForge.Cli.csproj" />
   </ItemGroup>
 
 </Project>
