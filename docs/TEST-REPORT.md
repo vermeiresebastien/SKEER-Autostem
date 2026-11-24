@@ -375,6 +375,61 @@ warnings (`D:\out\autostem-41-evidence\journal-publication-20261124-a\build-app.
 nothing reachable from ui-profile.json or settings.json - and `TestHookBinaryBoundaryTests` stayed green
 in both arms, so the release binary still carries no hook names.
 
+### Verification sweep of 2026-11-24, run against the committed tree
+
+Two units of this work carry no code of their own - the verification sweep, and the successor census
+harness's Live-free self-tests. Both were run at `13ad41b` with a clean working tree, so the numbers
+describe the commit rather than a pre-commit state. Evidence directory:
+`D:\out\autostem-41-evidence\verification\20261124T043938Z-371244\`.
+
+The focused gate over the seven classes it names - `LiveDialogPolicyTests`,
+`LiveTakeoverTerminationSafetyTests`, `LiveTakeoverCloseTests`, `LiveOwnershipGateTests`,
+`LiveOwnershipJournalTests`, `BatchRunnerTests`, `QueuePersistenceTests` - is **115 passed, 0 failed**,
+54 s (`step1-focused.log`). The full suite in the ordinary Release configuration is **588 passed,
+0 failed**, 41 s (`step2-full-normal.log`); with `-p:SkeerTestHooks=true` it is **599 passed, 0 failed**,
+37 s (`step3-full-hooks.log`). `dotnet build StemForge.slnx -c Release` - the solution file exists at the
+repo root, which is why this is one command and not three project builds - finished with
+**0 Warning(s), 0 Error(s)** (`step4-build-solution.log`, `step4b-rebuild-normal.log`).
+
+The hook exclusion is now recorded in both directions on one tree, because an absence scan only means
+something beside a presence scan. The Release `src/StemForge.Core/bin/Release/net10.0-windows/StemForge.Core.dll`
+(434,176 bytes) carries neither `STEMFORGE_CONTROLLED_OCCLUSION_FAILURE` nor `STEMFORGE_OCCLUSION_STAGING`
+in either encoding (`step5-scan-normal.txt`); a `SkeerTestHooks=true` build of the same sources
+(438,272 bytes, retained as `step5-hooks-Core.dll`) shows both names as UTF-16LE
+(`step5-scan-hooks.txt`). The ASCII form is absent from both arms, which is what makes UTF-16LE the
+discriminator rather than a spelling accident. Neither arm used the always-present
+`controlled-test-failure` enum.
+
+Identity, re-hashed after those builds so the tuple describes what is on disk now and not what was on
+disk before the last rebuild: `StemForge.Core.dll`
+`1565679595a109fd3bba4a696d1e4879a9fd57c7dd108ed4a881c4a31c218315`, `SkeerAutoSTEM.exe`
+`5dacef60fa2695798ee25b7c99fec2d4414b2d550b0084e8bae8b9ed1d99ab6d`, `autostem.exe`
+`64ec8a9c17f1a92c2cc90ff65a6571ba70593a4f80f30e94002a62739d1e4938`. `step6-identity.txt` pairs each with
+the six source blob hashes, the empty `git status --short` and `git diff --check` exit 0. Nothing was
+copied into `launch/`, installed, signed or released - that prohibition is the plan's own, and it is why
+the `launch/` repack is still an open item rather than something this sweep discharged.
+
+The successor census harness (`tools/live-probe/captionless-dialog-census.ps1` and
+`tools/live-probe/CaptionlessDialogCensus/Program.cs`, tracked since `500a3c5`) was then run in both of
+its Live-free modes against this tree. Its build re-emitted `src/StemForge.Core/bin/Release/net10.0-windows/StemForge.Core.dll`
+at 06:06:15Z with exactly the Release hash above, so these legs certify this tree's engine rather than
+the one from 2026-11-23:
+
+- `-ParseOnly` exits 0 reporting `"hostInvoked":false,"liveAccessPerformed":false` - it resolves the
+  project path and starts nothing (`step8-parseonly.log`).
+- `-SelfTest` exits 0 with `passed: true`, `exitCode: 7` against `expectedExitCode: 7`,
+  `screenshotCount: 2`, `distinctNames: true`, `dimensionsOk: true`, `overwriteRefused: true`,
+  `liveAccessPerformed: false` (`step8-selftest.log`, evidence root
+  `D:\out\autostem-41-evidence\20261124T0606139983344Z-pid49716\`). The two captures are
+  `20261124T0606176353909Z-pid13192-c001-self-test-first.png` and `…-c002-self-test-second.png`: the
+  UTC + PID + counter + purpose name is precisely what makes a second screenshot unable to land on a
+  first one, and the exit-code leg drives `cmd /c exit 7` through a .NET `Process` with
+  `UseShellExecute=false` and reads `ExitCode` off the held handle, which is the defect the original V4
+  wrapper had.
+
+What this does not cover is the harness's `-Live` mode. The legs that need a real Ableton session remain
+open, and they are blocked by the product's own ownership rules rather than by caution - see §4 and the
+outstanding rows in §5.
 
 ## 6. Benchmarks
 
