@@ -133,13 +133,20 @@ Before Live is touched, the app asks once and means it:
   has to stay in place — the detected Live build, the Suite condition, the screen hand-back, the
   lock-screen behaviour, the don't-click-during-those-seconds warning, the keep-awake request, and
   the display-scale constraint. Declining does not start a run.
-- **Takeover** (`LiveSessionTakeover`): a run needs Live to itself, so Live is closed and reopened
-  for each track. Before anything is closed the app lists every open session by title and asks.
-  A set that was already saved is written where it lives. A set that was never saved goes to the
-  recovery folder under a name built from its title and the clock, so nothing of yours is replaced.
+- **Takeover** (`LiveSessionTakeover`, `LiveOwnershipJournal`): a run needs Live to itself, so the
+  Live *it* launched is closed and reopened for each track. A run only touches a Live it started:
+  ownership is proved from a record written at launch — pid, process start time, executable and
+  which data root started it — never from the process name or the title bar, so an Ableton Live you
+  opened yourself is not saved, not closed, not raised and not typed into. The list the app shows
+  and asks about therefore covers the sessions this run may actually put away; when none of them is
+  its own, the run says so and stops. For a session it does own: a set that was already saved is
+  written where it lives. A set that was never saved goes to the recovery folder under a name built
+  from its title and the clock, so nothing of yours is replaced.
   **A set that cannot be saved is not thrown away either — it is left open, the run stops before
-  anything is closed, and the log names the session it stopped on.** The refusal path is a normal
-  outcome, and both answers are recorded in the log.
+  anything is closed, and the log names the session it stopped on.** Every refusal carries the code
+  that says which "no" it was — `unowned-session`, `owned-by-another-run`, `unsaved-work`,
+  `inaccessible-identity`, `session-would-not-close` — in the queue row, the log and the CLI line.
+  The refusal path is a normal outcome, and both answers are recorded in the log.
 - **The screen is yours between clicks** (`ScreenYield`): Live only accepts its own menu and clip
   commands while it is the front window, so it is raised, clicked, and the window you were looking
   at is handed back before the render starts. The decision is made from the actual foreground state
@@ -313,7 +320,8 @@ src/StemForge.App      WPF desktop app (the product)
 src/StemForge.App/Theme  the SKEER token set, defined once
 tools/StemForge.Cli    headless companion + UI Automation diagnostics (autostem.exe)
 tools/capture-window.ps1  PrintWindow screenshot tool used for the shots above
-tests/StemForge.Tests  457 automated tests (measured 2026-11-22; docs/TEST-REPORT.md §5 records each run)
+tests/StemForge.Tests  566 automated tests in a normal Release build, 577 with the test hooks
+                       compiled in (measured 2026-11-24; docs/TEST-REPORT.md §5 records each run)
 docs/SETUP.md          setup guide, overnight operation, the constraints
 docs/LIVE-AUTOMATION.md how the Live automation works, and what it depends on
 docs/TEST-REPORT.md    test report, benchmarks, what is verified and what still needs a check

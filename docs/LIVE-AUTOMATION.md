@@ -254,17 +254,58 @@ A foreign foreground window does not abort on first sight; the runner reclaims f
 five times before pausing (a Display Dimmer wake used to kill a run outright).
 
 A file-specific failure is only skipped after Live has returned to a known state; an
-unknown state pauses the batch. A run owns Live, so every session still open when a run
-starts is saved and then closed first, as far as it can be saved (`LiveSessionTakeover`). A set
+unknown state pauses the batch. A run needs Live to itself — but *which* Live it may touch is
+proved, not
+assumed, and it is proved before the app writes to a window: enumerating windows says nothing
+about whose Live this is, and looking is never what authorises a close. Every launch writes its own
+provenance record under `%LOCALAPPDATA%\SkeerAutoSTEM\live-runs\<run-id>-<pid>.json`
+(`LiveOwnershipJournal`): the run id, the pid, the process start time, the executable path and
+the data root that wrote it. `LiveOwnership.Resolve` answers `ThisRun` only when exactly one
+record names that pid and that record still matches the live process on pid, start time,
+executable and a Live-shaped process name. A pid reused by a different process, an executable
+that is not the one launched, a module path that cannot be read, two records claiming one pid,
+a record that will not parse, or no record at all resolves to something that is not `ThisRun`.
+That single answer is the gate (`LiveSessionTakeover.CloseSessionAsync`): anything but `ThisRun`
+returns before the window is waited for, so no activation, keystroke, close request or terminate
+can reach a Live this run did not start — and a successful save is never what authorises a close.
+A process being named `Ableton Live*` establishes nothing; the marker-in-the-title test
+`LiveWindowChoice` uses answers *which of our own windows* to build on, not whose Live this is.
+
+What a refusal was *for* is kept as its own code, because four different "no" answers are four
+different fixes: `unowned-session` (a Live the user opened), `owned-by-another-run` (an earlier
+run's or another agent's Live), `unsaved-work` (ours, but its set would not go to disk),
+`inaccessible-identity` (provenance that could not be read or trusted) and `session-would-not-close`
+(ours, its work safe, and neither `WM_CLOSE` nor the bounded terminate ended it). The code travels
+from the engine to `Job.RefusalReason`, into `queue.json`, into the run-log line
+(`LiveTakeoverRefused [<code>]: …`), into the queue row's sentence and into the CLI's
+`refused [<code>]:`. The `ErrorKind` deliberately stays the one value `LiveTakeoverRefused`, so a
+queue written before any of this still parses — a row naming a cause this build does not have is not
+repaired, it quarantines the file.
+
+Four of those five carriers are witnessed by the suite: the job, the log line, the queue file after a
+save/reload, and the row sentence (all five codes in `BatchRunnerTests` and
+`LiveOwnershipGateTests`). The CLI line is not: `--simulate` never selects a fault, so no run in this
+repo has printed `refused [<code>]:`. Its format is read from `Program.cs`, not observed, and a report
+that credits it as tested is going further than the evidence does.
+
+For the sessions this run *may* put away — only the ones it started — the rules are unchanged, but the
+moment they apply has moved. Nothing that was already open when the batch began is saved or closed.
+`ClearLiveAsync` runs at the start of every job, and the only session it can be entitled to is the Live
+this same batch launched for the previous track, because the run id in the launch record identifies the
+process, not the job (`LiveAutomationRunner.cs:105`, `LiveOwnership.cs:193`). A batch of one track
+therefore closes nothing: its Live is still open when the summary prints, and the next batch meets it as
+`owned-by-another-run` and stops — the row `LiveOwnershipGateTests` pins for that ownership, and the fix
+the setup table gives (close Live yourself, start again). A set
 that was already saved is written where it lives; a set that was never saved goes to
 `%LOCALAPPDATA%\SkeerAutoSTEM\recovered\<title>-<timestamp>.als`, and a name that already
 exists is bumped rather than replaced. The app asks **once, before the run begins**, whether it
-may take over the sessions it found; the engine itself never asks mid-run — the headless
-companion simply does what was agreed and logs what it closed. What that agreement commits to:
-a run that takes over Live never discards an open set. If a session has unsaved changes that
-cannot be named and written to the recovery folder, the run stops before closing anything and
-names the session it left open; only a session proven saved, or one with no unsaved changes, is
-ever closed or terminated.
+may take over the sessions it found; that answer only ever covers the sessions this run started, so
+an OK on the dialog cannot make somebody else's Live ours. The engine itself never asks mid-run —
+the headless companion simply does what was agreed and logs what it closed. What that agreement
+commits to: a run that puts away its own Live never discards an open set. If a session has unsaved
+changes that cannot be named and written to the recovery folder, the run stops before closing
+anything and names the session it left open; only a session proven saved, or one with no unsaved
+changes, is ever closed or terminated.
 
 Live also has to be *idle*. While it is analysing files it accepts the
 Create > Separate Stems command and drops it, which is what stalled the first real batch
@@ -367,9 +408,12 @@ clip — Live then separates the wrong audio, which is worse than the refused cl
 written to escape.
 
 And when the point is justifiable but covered, the covering window decides what happens
-(**`SelfOcclusion`**). `GuardedInput` refuses a click whose point belongs to something else, and on
-2026-11-21 that something was Skeer autoSTEM's own window standing over Live's session area: the
-guard was right, the job died reporting Live's refusal. If the window on top is ours — proved by its
+(**`SelfOcclusion`**, sequenced by **`OcclusionRecovery`**). `GuardedInput` refuses a click whose
+point belongs to something else, and on 2026-11-21 that something was Skeer autoSTEM's own window
+standing over Live's session area: the guard was right, the job died reporting Live's refusal. The
+verdict is now asked *before* anything is pressed — `GuardedInput.RefusalReason` answers it with no
+side effect, and a covered point goes into the recovery without ever having cost a click into our own
+window. If the window on top is ours — proved by its
 process id, seconded by its title — the run moves it by the smallest straight slide that uncovers the
 point (`SetWindowPos` with `SWP_NOACTIVATE | SWP_NOZORDER`, so neither the foreground nor the z-order
 is what changed), clicks once more through the same guard, and puts the window back in a `finally`

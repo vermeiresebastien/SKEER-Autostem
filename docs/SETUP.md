@@ -104,8 +104,9 @@ failed tracks, or add new files.*, *Ableton Live was not found. Open Diagnostics
 it.* and so on. The counts beside it come from the queue itself, so two failed rows read
 "2 failed · 0 ready" even before any run has happened.
 
-On the first run, Skeer autoSTEM shows the conditions a run needs (a run owns Live and closes
-it between tracks, each track takes the screen for a few seconds and hands it back before the
+On the first run, Skeer autoSTEM shows the conditions a run needs (a run only touches a Live it
+started and closes that Live between tracks, each track takes the screen for a few seconds and hands
+it back before the
 render, do not click inside the Live window during those seconds, Windows is asked to stay
 awake, Live must stay on the monitor it launched on). Accept it and the batch starts. You can
 prepare a whole queue with Live closed; Live is only started when you press Run.
@@ -151,7 +152,7 @@ Conditions the automation depends on:
 | Condition | Why |
 | --- | --- |
 | Desktop **unlocked** while a track is being set up | Synthetic input needs an interactive desktop, so a locked desktop is detected and the batch pauses rather than typing into the lock screen. A render already running is unaffected: lock it if you like, and press Run again after unlocking. |
-| Live sessions that are open get saved and closed at Run | A run owns Live. The app lists the sessions that are open and asks **once, before the run starts**; the headless companion does not ask and logs what it closed. Anything still open is saved first - an unsaved set lands in `…\SkeerAutoSTEM\recovered\` under a stamped name. Save your own work up front if you would rather pick the name. A run that takes over Live never discards an open set: if a session has unsaved changes that cannot be named and written to the recovery folder, the run stops before closing anything, names the session it left open, and only a session proven saved - or one with no unsaved changes - is ever closed or terminated. |
+| A Live this run started gets saved and closed; a Live it did not, is left alone | A run only touches a Live it launched itself, and that is proved from a record the run wrote at launch - the pid, the process start time, the executable and which data root started it - not from the process name or the window title. The app lists the sessions that are open and asks **once, before the run starts**; if none of them is this run's, the dialog says so and the answer cannot change it: pressing Run does not save, close, raise or type into somebody else's Live. The run stops instead, and the log names the session it stopped on and why (`unowned-session`, `owned-by-another-run`, `unsaved-work`, `inaccessible-identity`, `session-would-not-close`). Close Live yourself and start again is the fix for the first two. The headless companion asks nothing at all and logs what it closed, which is why the same rule has to be code rather than a dialog. For a session this run *does* own, anything still open is saved first - an unsaved set lands in `…\SkeerAutoSTEM\recovered\` under a stamped name; save your own work up front if you would rather pick the name. A run that puts away its own Live never discards an open set: if a session has unsaved changes that cannot be named and written to the recovery folder, the run stops before closing anything, names the session it left open, and only a session proven saved - or one with no unsaved changes - is ever closed or terminated. |
 | Live not busy with file analysis | Live accepts the Separate Stems command and drops it while scanning its library. The run presses Live's own analysis-pause control when that scan is in progress, and waits for the status line to go quiet, which on a large library can take minutes. The wait is bounded and the run then continues anyway - what decides whether the command can be taken is Live greying it out or not. |
 | Do not use mouse/keyboard over **Live** while it is being **set up** | The few seconds that select the clip, open the Create menu and tick the dialog's boxes are real input, and taking focus away from Live stops it safely but interrupts the track. **The render itself needs no input**: the moment `Separate` is pressed the screen goes back to whatever window had it, and you can work normally - including over Live - until the next track. |
 | The app window may move sideways while a clip is being clicked | If the Skeer autoSTEM window is the thing covering the point Live said its clip occupies, the run slides it clear of that point - the cheapest of four edge moves, keeping its size - clicks, and puts it back where it was before the next stage. You will see this happen; it is the alternative the app chose over reporting a clip as missing. Turn it off with `"MoveOurWindowForClicks": false` in `…\SkeerAutoSTEM\ui-profile.json` and the run refuses that click and says so instead. It never moves a window that merely shares our title but belongs to another process. |
@@ -182,3 +183,46 @@ Tick **Use simulated engine (no Ableton Live)** there to exercise the queue, res
 verification and publishing logic without Live. The header chip changes to
 **Simulated engine** and the app never claims otherwise. **Results from the simulated
 engine are not Ableton stems** — it exists for testing only.
+
+---
+
+## 7. What a run writes, and what it cleans up
+
+Everything below is stated from the code that writes it (`OutputPublisher`, `BatchRunner`,
+`QueueService`/`JsonStore`, `RunLog`, `AppPaths`), not from what a folder is expected to hold.
+`R` is `%LOCALAPPDATA%\SkeerAutoSTEM`, redirected by `STEMFORGE_DATA_ROOT` except for
+`startup.log`, which begins before that setting can be read.
+
+**Deleted as the run goes.** The staging folder for a job,
+`<output>\.autostem-staging\<job-id>`, is removed when publishing succeeds and by a `Cleanup`
+call on every path that gives up — copy failure, verification failure, name resolution failure.
+The verification-while-publishing variant, `<job-id>-partial`, is pre-cleaned if it is left over
+from an earlier attempt and removed in a `finally`, so it goes whether the partial survived or not.
+Both `Cleanup` calls swallow their own errors: a staging folder that Windows will not delete is
+left there, and the next attempt for that job deletes it before starting again.
+`.stemforge-write-test.tmp` — the one-byte probe written into the output folder to prove it is
+writable before any stem is — is written and deleted in the same block, so it only stays behind if
+the delete itself fails, which is also the case that reports `Output folder is not writable`.
+`R\live-runs\<run-id>-<pid>.json` — the provenance record of each Live a run launched, which is what
+tells a later run whose session it is — is written at launch and deleted once the process it names is
+gone; a run only ever deletes its own entries, and the first prune also deletes the single
+`live-launched.json` an older build overwrote each launch.
+
+**Written and deliberately kept.** The per-track output folder and its `autostem.manifest.json`,
+plus any `(partial)`, `(partial 2)`, … result folder the uniquifier had to use. `R\recovered\` holds
+the Live sets a takeover saved for you — that is work, not litter. `R\settings.json`,
+`R\ui-profile.json` and `R\queue.json` are the product's own state.
+
+**Written, and nothing deletes it.** `R\work\<job-id>` — the throwaway Live project a track is
+separated inside — is wiped and rebuilt at the *start* of the job that uses it, so a finished batch
+leaves the last job's project on disk; the folder before it was cleared by the next job's start, not
+by the run ending. Run logs, `R\logs\run-<stamp>-<guid>.log` (the name is truncated to 30
+characters, so the GUID you see is partial), are never rotated or trimmed — a folder of logs grows
+one file per launch. So does the screenshot set in `R\logs\screenshots\`, which is named
+`<stamp>-<reason>.png` for the reasons `unexpected`, `takeover-refused`, `unexpected-dialog`,
+`create-menu`, `separation-stalled`, `separation-silent` and whatever error kind the failure
+carried; only a screenshot that could not be read back as a PNG is deleted. A `queue.json` that
+would not parse is moved to `queue.json.corrupt-<utc seconds>` and left there for inspection rather
+than discarded, and every JSON write passes through a temporary `.<name>.<guid>.tmp` beside the real
+file, which is only left behind if that write threw. `R\staging` is declared in `AppPaths` and is
+not used by anything.
