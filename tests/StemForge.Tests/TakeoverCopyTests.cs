@@ -140,4 +140,21 @@ public sealed class TakeoverCopyTests
         Assert.Contains("never discards an open set", conditions);
         Assert.Contains("stops before closing anything", conditions);
     }
+
+    [Fact]
+    public void TakeoverCopyStatesThatSaveProofAloneDoesNotAuthorizeTermination()
+    {
+        var open = new List<RunningLiveSession>
+        {
+            new(4321, "Untitled.als", LiveSessionKind.Foreign),
+        };
+
+        var confirmation = LiveRunCopy.TakeoverConfirmation(open, @"C:\Skeer\recovered");
+        var conditions = LiveRunCopy.RunConditions("Ableton Live 12.3 Suite");
+
+        Assert.Contains("necessary but not sufficient", confirmation);
+        Assert.Contains("unresolved or unreadable dialog", confirmation);
+        Assert.Contains("necessary but not sufficient", conditions);
+        Assert.Contains("unresolved or unreadable dialog", conditions);
+    }
 }

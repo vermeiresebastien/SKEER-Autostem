@@ -244,10 +244,10 @@ public static class LiveUi
     }
 
     /// <summary>
-    /// The four different things "Live showed no such slot" can mean, kept apart because a person
+    /// The five different things "Live showed no such slot" can mean, kept apart because a person
     /// reading the log can only act on one of them.
     /// </summary>
-    public enum ClipOutcome { Found, RootMissing, TreeUnreadable, TreeTruncated, Absent }
+    public enum ClipOutcome { Found, RootMissing, TreeUnreadable, TreeTruncated, Absent, SlotStale }
 
     /// <summary>
     /// What one trip across Live's tree for a clip slot turned up, said in strings and numbers only:
@@ -352,9 +352,52 @@ public static class LiveUi
     }
 
     /// <summary>
+    /// The same answer for a slot that is already in hand, without asking Live for the tree again.
+    ///
+    /// Measured against Live 12.3.2: once this run's own window stands in front of Live, a fresh walk
+    /// reads a pruned tree - the dump falls from 588 lines to 73 and the session-view groups vanish with
+    /// it - so a coordinate path that re-walks to find where to click is aiming at a question the cover
+    /// it just created has made unanswerable. It then dies as "no justifiable point" without ever
+    /// reaching the guard that would uncover the target, which is the one thing this path exists to test.
+    /// The element resolved while Live was still visible keeps reporting its own rectangle, so that is
+    /// what the click is aimed from.
+    ///
+    /// <see cref="IsClipSlotName"/> still decides, exactly as it does in the walk: a recycled element
+    /// whose label no longer names this clip is a box Live named for some other clip, and clicking it
+    /// would separate the wrong audio - worse than the refused click this returns. Both ways a cached
+    /// element stops meaning this clip - a relabel and a vanished rectangle - come back as
+    /// <see cref="ClipOutcome.SlotStale"/>, which says the element went stale rather than claiming a
+    /// walk of the tree that never happened here.
+    /// </summary>
+    public static ClipLookup LookupFromElement(AutomationElement slot, string clipName, IntPtr mainWindow)
+    {
+        var root = FromHandle(mainWindow);
+        var title = root is null ? string.Empty : Name(root);
+
+        if (root is null)
+            return new ClipLookup { Outcome = ClipOutcome.RootMissing, RootHandle = mainWindow };
+
+        var name = Name(slot);
+        if (!IsClipSlotName(name, clipName))
+            return new ClipLookup { Outcome = ClipOutcome.SlotStale, RootTitle = title, RootHandle = mainWindow };
+
+        var geometry = GeometryOf(slot, name);
+        return geometry is null
+            ? new ClipLookup { Outcome = ClipOutcome.SlotStale, RootTitle = title, RootHandle = mainWindow }
+            : new ClipLookup
+            {
+                Outcome = ClipOutcome.Found,
+                Slot = slot,
+                RootTitle = title,
+                RootHandle = mainWindow,
+                Geometry = geometry,
+            };
+    }
+
+    /// <summary>
     /// The miss as one sentence, opening with the words the docs and earlier logs already use so a
     /// reader searching for a past run still finds it. Kept free of <see cref="AutomationElement"/>
-    /// so the five causes can be tested without a desktop.
+    /// so the six causes can be tested without a desktop.
     /// </summary>
     public static string DescribeClipMiss(ClipLookup lookup, string clipName)
     {
@@ -377,6 +420,11 @@ public static class LiveUi
             ClipOutcome.Absent =>
                 $"the clip slot for '{clipName}' was not found through UI Automation (outcome=absent, " +
                 $"{root}, {lookup.ElementCount} elements read, none named like a slot for it)",
+            ClipOutcome.SlotStale =>
+                $"the clip slot for '{clipName}' was there when this run looked and is not the same element " +
+                $"now (outcome=slot-stale, {root}, the element in hand either carries another clip's label " +
+                "or reports no rectangle, which is how Live recycles a session-view cell; the click was not " +
+                "aimed at it, and no fresh walk of the tree was attempted here)",
             ClipOutcome.Found =>
                 $"the clip slot for '{clipName}' was not there the first time and is there now " +
                 $"(outcome=found-on-reread, {root}, named '{Name(lookup.Slot!)}') - the wait ended " +
@@ -384,7 +432,8 @@ public static class LiveUi
             _ => $"the clip slot for '{clipName}' was not found through UI Automation (outcome=unknown)",
         };
 
-        if (lookup.Outcome is ClipOutcome.RootMissing or ClipOutcome.TreeUnreadable or ClipOutcome.Found)
+        if (lookup.Outcome is ClipOutcome.RootMissing or ClipOutcome.TreeUnreadable
+            or ClipOutcome.Found or ClipOutcome.SlotStale)
             return head;
 
         return lookup.NeighbourNames.Count == 0

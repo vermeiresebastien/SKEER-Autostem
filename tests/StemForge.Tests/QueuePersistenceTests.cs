@@ -164,4 +164,59 @@ public sealed class QueuePersistenceTests
         Assert.Empty(store.Load());
         Assert.Single(Directory.GetFiles(workspace.Root, "queue.json.corrupt-*"));
     }
+
+    /// <summary>
+    /// The named safety refusal is a durable classification, not a runtime-only label: a queue
+    /// written by a run that stopped itself on purpose comes back saying so, so the app and the
+    /// CLI can both keep distinguishing it from an unexpected failure after the restart.
+    /// </summary>
+    [Fact]
+    public void ATakeoverRefusalSurvivesTheQueueUnderItsOwnName()
+    {
+        using var workspace = new TempWorkspace();
+        var store = new QueueStore(workspace.Path("queue.json"));
+
+        var job = MakeJob(workspace.Path("track.wav"), JobProfile.Default, workspace.Root);
+        job.Status = JobStatus.Failed;
+        job.ErrorKind = ErrorKind.LiveTakeoverRefused;
+        job.Error = "Live's open sessions hold unsaved work; nothing was closed.";
+        job.RefusalReason = "unsaved-work";
+        store.Save(new[] { job });
+
+        var json = File.ReadAllText(store.FilePath);
+        Assert.Contains("\"LiveTakeoverRefused\"", json);
+        Assert.Contains("unsaved-work", json);
+
+        var round = store.Load().Single();
+        Assert.Equal(ErrorKind.LiveTakeoverRefused, round.ErrorKind);
+        Assert.NotEqual(ErrorKind.Unknown, round.ErrorKind);
+
+        // The kind says a takeover refused; only the code says which of the four no answers it was,
+        // and the row sentence and the CLI line are both built from it after the restart.
+        Assert.Equal("unsaved-work", round.RefusalReason);
+    }
+
+    [Fact]
+    public void ARefusalCodeIsStoredPerCodeAndNothingInventsOneWhenItIsAbsent()
+    {
+        using var workspace = new TempWorkspace();
+        var store = new QueueStore(workspace.Path("queue.json"));
+
+        // A row written before the code existed, and a refusal whose code was never recorded: neither
+        // may come back claiming a reason it was not given.
+        var legacy = MakeJob(workspace.Path("a.wav"), JobProfile.Default, workspace.Root);
+        legacy.Status = JobStatus.Failed;
+        legacy.ErrorKind = ErrorKind.LiveTakeoverRefused;
+        legacy.Error = "Live's open sessions hold unsaved work; nothing was closed.";
+
+        var other = MakeJob(workspace.Path("b.wav"), JobProfile.Default, workspace.Root);
+        other.Status = JobStatus.Failed;
+        other.ErrorKind = ErrorKind.LiveCrashed;
+
+        store.Save(new[] { legacy, other });
+        var loaded = store.Load();
+
+        Assert.All(loaded, job => Assert.Null(job.RefusalReason));
+        Assert.DoesNotContain("unowned-session", File.ReadAllText(store.FilePath));
+    }
 }

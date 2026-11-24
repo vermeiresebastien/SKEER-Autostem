@@ -18,9 +18,15 @@ namespace StemForge.Core.Live;
 public static class LiveRunCopy
 {
     /// <summary>
-    /// The confirmation shown while the window titles still say what is open, before a run saves
-    /// and closes every Live it finds.
+    /// The confirmation shown while the window titles still say what is open, before a run starts
+    /// against a desktop that already has a Live on it.
     /// </summary>
+    /// <remarks>
+    /// The sentence used to promise that everything listed would be "saved and closed". Nothing on
+    /// that list can be, unless this run launched it - and a session seen before the run has launched
+    /// anything by definition was not. The copy says what the run now does instead: it stops. A
+    /// confirmation that promises a takeover the code refuses is a lie the user acts on.
+    /// </remarks>
     /// <param name="recoveryRoot">
     /// Passed in rather than read here so a check can name the folder it expects; the app calls
     /// the one-argument form and gets <see cref="StemForge.Core.Support.AppPaths.RecoveryRoot"/>.
@@ -30,17 +36,31 @@ public static class LiveRunCopy
     {
         var list = Sessions(open);
         var folder = recoveryRoot ?? StemForge.Core.Support.AppPaths.RecoveryRoot;
+        var ours = open.Count(s => s.MayTakeOver);
 
-        return
-            "A run needs Ableton Live to itself, so Live is closed and reopened for each " +
-            $"track.\n\nThese sessions are open now and will be saved and closed:\n\n{list}\n\n" +
+        var whatHappens = ours == 0
+            ? "None of these were started by this run, so this run will not save, close, raise or " +
+              "type into any of them. It stops, and the log names the session it stopped on.\n\n" +
+              "Close them in Ableton Live yourself, then start the batch again.\n\n"
+            : "These are the ones this run started, and it will put them away:\n\n" +
+              $"{Sessions(open.Where(s => s.MayTakeOver).ToList())}\n\n";
+
+        var savedSet =
             "A set that was already saved is written where it lives. A set that was never saved " +
             $"goes to\n\n  {folder}\n\n" +
             "under a name built from its title and the clock, so nothing of yours is replaced. A " +
             "set that cannot be saved is left open: the run stops before anything is closed, and " +
             "the log names the session it stopped on. Save it in Live, then start the batch " +
-            "again.\n\n" +
-            "Close these sessions and start the batch?";
+            "again.\n\nA saved or clean set is necessary but not sufficient: an unresolved or " +
+            "unreadable dialog also stops the run before Live is terminated.\n\n";
+
+        return
+            "A run needs Ableton Live to itself, so Live is closed and reopened for each " +
+            $"track.\n\nThese sessions are open now:\n\n{list}\n\n" +
+            whatHappens + savedSet +
+            (ours == 0
+                ? "Start the batch anyway, and stop if the sessions are still open?"
+                : "Close these sessions and start the batch?");
     }
 
     /// <summary>What the log records when the user accepts the takeover.</summary>
@@ -66,10 +86,15 @@ public static class LiveRunCopy
         "    identify as Standard, Intro or Lite - and identification is by the name the install\n" +
         "    carries, not by a licence check. Where nothing names an edition, the app cannot tell\n" +
         "    and does not refuse: Live's own menu is the last word there.\n" +
-        "  - A run that takes over Ableton Live never discards an open set. If a session has\n" +
+        "  - A run only touches a Live it started. An Ableton Live that is already open when the\n" +
+        "    batch begins is left running, unsaved and unopened: it is neither saved, closed nor\n" +
+        "    typed into, and the run stops with the session it stopped on named in the log.\n" +
+        "  - A run that puts away its own Live never discards an open set. If a session has\n" +
         "    unsaved changes that cannot be named and written to the recovery folder, the run\n" +
         "    stops before closing anything and names the session it left open; only a session\n" +
-        "    proven saved, or one with no unsaved changes, is ever closed or terminated.\n" +
+        "    proven saved, or one with no unsaved changes, is ever closed or terminated. That\n" +
+        "    proof is necessary but not sufficient: an unresolved or unreadable dialog also\n" +
+        "    stops the run before Live is terminated.\n" +
         "  - Each track takes the screen for a few seconds: Live only accepts its own menu\n" +
         "    and clip commands while it is the window in front, so it is raised, clicked,\n" +
         "    and the screen is handed back to you before the render starts.\n" +

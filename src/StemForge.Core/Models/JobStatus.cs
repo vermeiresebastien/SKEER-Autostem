@@ -86,4 +86,23 @@ public enum ErrorKind
     /// answering, which is why the retired member above is still declared.
     /// </summary>
     ClipNotSelected,
+
+    /// <summary>
+    /// An expected safety refusal, not a fault: Live had open sessions whose unsaved work could
+    /// not be put away, so the takeover stopped and nothing else was touched. It reaches a queue
+    /// under its own name so the run log, the screenshot, the row and the CLI status all say
+    /// "refused on purpose" instead of grouping it with <see cref="Unknown"/>. Refusing stays the
+    /// behaviour; only the classification is named here.
+    /// </summary>
+    LiveTakeoverRefused,
+
+    /// <summary>
+    /// A validation leg's own deliberate stop, not a fault in the product: a test build was asked to
+    /// fail at a named point so the recovery's restoration could be watched. It is compiled in only
+    /// when the build passes <c>-p:SkeerTestHooks=true</c>, so a shipped binary cannot raise it and an
+    /// operator's settings cannot ask for it. It sits outside <c>ShouldPauseBatch</c>'s list because a
+    /// leg that stops itself does not leave Live or the destination in an unknown state - it leaves the
+    /// window where it found it.
+    /// </summary>
+    ControlledTestFailure,
 }

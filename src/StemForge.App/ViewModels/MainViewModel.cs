@@ -577,15 +577,37 @@ public sealed class MainViewModel : ObservableObject
 
         var destination = DestinationRoot();
         var profile = new JobProfile(SelectedStems == Stems.None ? Stems.All : SelectedStems, SelectedMode);
-        var added = _queue.AddPaths(list, IsRecursiveImport, profile, destination);
+        var addition = _queue.AddPaths(list, IsRecursiveImport, profile, destination);
 
         RefreshJobs();
-        StatusMessage = added == 0
-            ? "Nothing new was added (already in the queue)."
-            : $"Added {added} file(s).";
+        StatusMessage = StatusForAddition(addition);
         RaiseCommandStates();
-        _log.Info($"queue: added {added} item(s) from {list.Count} input(s)");
-        return added;
+        _log.Info($"queue: added {addition.Added} of {list.Count} input(s), " +
+                  $"{addition.AlreadyQueued} already queued, {addition.Rejected.Count} rejected");
+        foreach (var rejection in addition.Rejected)
+            _log.Warn($"queue: rejected {rejection}");
+        return addition.Added;
+    }
+
+    /// <summary>
+    /// Says what happened to the inputs, including the ones that became nothing. The old wording
+    /// blamed "already in the queue" for every zero, so a mistyped path read as a duplicate.
+    /// </summary>
+    private static string StatusForAddition(QueueAddition addition)
+    {
+        if (addition.Added > 0)
+            return addition.Rejected.Count == 0
+                ? $"Added {addition.Added} file(s)."
+                : $"Added {addition.Added} file(s), rejected {addition.Rejected.Count} - {addition.Rejected[0]}";
+
+        if (addition.AlreadyQueued > 0)
+            return addition.Rejected.Count == 0
+                ? "Nothing new was added (already in the queue)."
+                : $"{addition.AlreadyQueued} already queued, rejected {addition.Rejected.Count} - {addition.Rejected[0]}";
+
+        return addition.Rejected.Count == 0
+            ? "Nothing new was added."
+            : $"Nothing was added - {addition.Rejected[0]}";
     }
 
     /// <summary>Rows are built with a live view of the batch settings so drift can be shown.</summary>
@@ -742,8 +764,19 @@ public sealed class MainViewModel : ObservableObject
             return;
         }
 
-        // Freeze the current settings onto every unfinished job.
-        _queue.FreezeSettings(new JobProfile(SelectedStems, SelectedMode), DestinationRoot());
+        // The switches are the operator's, and pressing Run freezes them. The output folder is only
+        // the operator's if it was chosen here: a batch queued with `autostem enqueue --dest DIR`
+        // carries its own destination on every job, and relocating those jobs to whatever this window
+        // shows would write the stems somewhere nobody chose for them. So the two cases are put apart,
+        // and the one that matters is asked out loud.
+        var runDestination = DestinationForRun(out var destinationRefused);
+        if (destinationRefused)
+        {
+            StatusMessage = "Run not started: the output folder was not settled.";
+            return;
+        }
+
+        _queue.FreezeSettings(new JobProfile(SelectedStems, SelectedMode), runDestination);
         RefreshJobs();
 
         var jobs = _queue.Jobs.ToList();
@@ -1086,6 +1119,60 @@ public sealed class MainViewModel : ObservableObject
     private string DestinationRoot() => string.IsNullOrWhiteSpace(OutputFolder)
         ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyMusic), "Skeer autoSTEM")
         : OutputFolder;
+
+    /// <summary>
+    /// Where the next run writes, settled with the operator rather than assumed.
+    ///
+    /// Returns <see cref="DestinationRoot()"/> when nothing contradicts it - the queue is empty of
+    /// destinations, or every unfinished job already points at the folder chosen here - and <c>null</c>
+    /// in two different cases, told apart by <paramref name="cancelled"/>: the operator chose to leave
+    /// each job where it was queued, or chose to start nothing at all.
+    ///
+    /// A queue that disagrees with this window is the case the CLI makes. Enqueue deliberately stores
+    /// its destination per job instead of overwriting the app's default, so the two can legitimately
+    /// differ; silently moving somebody's prepared batch would be a write to their queue data.
+    /// </summary>
+    private string? DestinationForRun(out bool cancelled)
+    {
+        cancelled = false;
+        var chosen = DestinationRoot();
+
+        var elsewhere = _queue.Jobs
+            .Where(j => j.Status is not (JobStatus.Completed or JobStatus.Skipped))
+            .Select(j => j.DestinationRoot)
+            .Where(d => !string.IsNullOrWhiteSpace(d))
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+
+        if (elsewhere.Length == 0 ||
+            (elsewhere.Length == 1 && string.Equals(elsewhere[0], chosen, StringComparison.Ordinal)))
+            return chosen;
+
+        var listed = string.Join("\n", elsewhere.Select(d => "        " + d));
+
+        var answer = MessageBox.Show(
+            $"The output folder chosen here is:\n        {chosen}\n\n" +
+            $"{elsewhere.Length} queued job(s) already point at a folder of their own:\n{listed}\n\n" +
+            "Yes   - run each job where it already points.\n" +
+            "No    - move every job to the folder chosen here.\n" +
+            "Cancel - start nothing.",
+            "Skeer autoSTEM - where the stems go",
+            MessageBoxButton.YesNoCancel, MessageBoxImage.Question);
+
+        switch (answer)
+        {
+            case MessageBoxResult.Cancel:
+                cancelled = true;
+                _log.Info("run not started: the output folder was not settled");
+                return null;
+            case MessageBoxResult.No:
+                _log.Info($"run destination: every unfinished job moved to '{chosen}'");
+                return chosen;
+            default:
+                _log.Info("run destination: each job keeps the folder it was queued with");
+                return null;
+        }
+    }
 
     private void RaiseCommandStates()
     {

@@ -30,6 +30,7 @@ public sealed class SaveDialogNamingTests
     private static readonly string[] ExpectedReasons =
     {
         "ok", "no-edit-control", "value-not-set", "no-save-button", "enter-ignored", "dialog-still-open",
+        "boundary-changed",
     };
 
     /// <summary>Shows a dialog of the given shape on its own thread and hands back its window.</summary>

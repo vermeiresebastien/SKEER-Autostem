@@ -33,6 +33,15 @@ public sealed class Job
 
     public ErrorKind ErrorKind { get; set; } = ErrorKind.None;
 
+    /// <summary>
+    /// For <see cref="ErrorKind.LiveTakeoverRefused"/> only: the stable reason code -
+    /// <c>unowned-session</c>, <c>owned-by-another-run</c>, <c>unsaved-work</c>,
+    /// <c>inaccessible-identity</c>, <c>session-would-not-close</c>. The kind has to stay one value
+    /// so a queue written by an older build still parses, and the code is what keeps the different
+    /// "no" answers distinguishable in the queue file, the log and the CLI line.
+    /// </summary>
+    public string? RefusalReason { get; set; }
+
     /// <summary>Folder the verified stems were published into (relative to the destination root).</summary>
     public string? ResultFolder { get; set; }
 
@@ -70,12 +79,13 @@ public sealed class Job
 
     public void Touch() => UpdatedUtc = DateTime.UtcNow;
 
-    public void Fail(ErrorKind kind, string message)
+    public void Fail(ErrorKind kind, string message, string? refusalReason = null)
     {
         Status = JobStatus.Failed;
         Stage = JobStage.Failed;
         ErrorKind = kind;
         Error = message;
+        RefusalReason = refusalReason;
         Touch();
     }
 
@@ -85,6 +95,7 @@ public sealed class Job
         Stage = JobStage.Queued;
         ErrorKind = ErrorKind.None;
         Error = string.IsNullOrEmpty(message) ? null : message;
+        RefusalReason = null;
         PartialFiles.Clear();
         PartialFolder = null;
         Touch();

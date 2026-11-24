@@ -28,6 +28,7 @@ public readonly record struct InjectionResult(InjectionOutcome Outcome, string R
     public ErrorKind Kind => Reason switch
     {
         GuardedInput.DesktopNotInteractive => ErrorKind.DesktopLocked,
+        GuardedInput.ControlledTestFailure => ErrorKind.ControlledTestFailure,
         _ => ErrorKind.LiveLostFocus,
     };
 
@@ -66,6 +67,13 @@ public static class GuardedInput
     public const string TargetWindowGone = "target-window-gone";
     public const string ForegroundIsNotTheTarget = "foreground-is-not-the-target";
     public const string CoveredAtTheTargetPoint = "covered-at-the-target-point";
+
+    /// <summary>
+    /// Not a guard verdict - nothing here decided to hold the desktop back. A test build asked for a
+    /// failure at a named point in the occlusion recovery, and this is the code that names it so the
+    /// log, the row, the screenshot and the exit status all carry the same grep-able word.
+    /// </summary>
+    public const string ControlledTestFailure = "controlled-test-failure";
 
     /// <summary>
     /// Clicks <paramref name="at"/> (screen pixels) on behalf of <paramref name="targetWindow"/>.
@@ -192,7 +200,15 @@ public static class GuardedInput
         }
     }
 
-    private static InjectionResult Refused(string reason, IntPtr targetWindow, System.Drawing.Point? at)
+    /// <summary>
+    /// The refusal an unpressed verdict implies.
+    ///
+    /// <see cref="Click"/> builds this after a guard has already stopped it, and a caller that asked
+    /// <see cref="RefusalReason"/> instead needs the same record without having sent anything: the
+    /// sentence, the reason code and the <see cref="InjectionResult.Kind"/> are read from the desktop,
+    /// not from a press. Nothing here touches the pointer or the keyboard.
+    /// </summary>
+    public static InjectionResult Refused(string reason, IntPtr targetWindow, System.Drawing.Point? at)
     {
         var foreground = WindowControl.GetForegroundWindow();
 

@@ -25,6 +25,7 @@ public static class EngineFailures
         ErrorKind.ClipNotSelected,
         ErrorKind.DesktopLocked,
         ErrorKind.AnotherRunnerActive,
+        ErrorKind.LiveTakeoverRefused,
     ];
 
     public static bool IsLiveOnly(ErrorKind kind) => Array.IndexOf(LiveOnly, kind) >= 0;

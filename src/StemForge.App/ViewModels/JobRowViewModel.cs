@@ -1,3 +1,4 @@
+using StemForge.Core.Live;
 using StemForge.Core.Media;
 using StemForge.Core.Models;
 
@@ -116,7 +117,7 @@ public sealed class JobRowViewModel : ObservableObject
         get
         {
             var reason = Job.Error?.Trim();
-            if (string.IsNullOrEmpty(reason)) reason = FallbackReason(Job.ErrorKind);
+            if (string.IsNullOrEmpty(reason)) reason = FallbackReason(Job.ErrorKind, Job.RefusalReason);
             return reason;
         }
     }
@@ -124,7 +125,7 @@ public sealed class JobRowViewModel : ObservableObject
     /// <summary>True when a failed attempt kept verified partial stems.</summary>
     public bool HasPartial => Job.PartialFiles.Count > 0;
 
-    private static string FallbackReason(ErrorKind kind) => kind switch
+    private static string FallbackReason(ErrorKind kind, string? refusalCode = null) => kind switch
     {
         ErrorKind.SourceMissing => "The source file is missing.",
         ErrorKind.SourceChanged => "The source file changed after it was added.",
@@ -136,6 +137,11 @@ public sealed class JobRowViewModel : ObservableObject
         ErrorKind.DiskFull => "Not enough free space on the output drive.",
         ErrorKind.DestinationUnwritable => "The output folder is not writable.",
         ErrorKind.SeparationTimeout => "Stem separation timed out.",
+        // Four different "no" answers, and the row has to say which one it got: a Live the run did
+        // not start, a Live another run owns, unsaved work that would not go to disk, and provenance
+        // that could not be trusted are not the same thing to fix. The sentences themselves are Core
+        // data, keyed to the code the queue stored, so the row and the log cannot disagree.
+        ErrorKind.LiveTakeoverRefused => TakeoverRefusalReasons.RowSentenceForCode(refusalCode),
         _ => "Processing failed.",
     };
 

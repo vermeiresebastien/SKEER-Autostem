@@ -38,8 +38,18 @@ public static class AppPaths
     /// </summary>
     public static string RecoveryRoot => Path.Combine(Root, "recovered");
 
-    /// <summary>Which Live process the last launch started, so orphans stay attributable.</summary>
-    public static string LiveLaunchRecordFile => Path.Combine(Root, "live-launched.json");
+    /// <summary>
+    /// Per-run provenance for every Live this machine started: one file per launch, named by the run
+    /// that wrote it, so a second launch cannot overwrite the first run's claim on a running Live.
+    /// </summary>
+    public static string LiveRunsFolder => Path.Combine(Root, "live-runs");
+
+    /// <summary>
+    /// The single mutable attribution file an older build wrote. Nothing reads it any more -
+    /// <see cref="Live.LiveOwnershipJournal.Prune"/> deletes it so a stale claim cannot sit beside the
+    /// journal and be mistaken for provenance by whoever next inspects the folder.
+    /// </summary>
+    public static string LegacyLiveLaunchRecordFile => Path.Combine(Root, "live-launched.json");
 
     public static void EnsureCreated()
     {

@@ -121,7 +121,7 @@ public sealed class LiveAutomationRunner : ISeparator
             Report(request, JobStage.LaunchingLive);
             process = LaunchLive(request.Install.ExePath, projectPath);
             _log.Info($"launched Live (pid {process.Id})", request.Job);
-            LiveLaunchRecord.Write(process, request.Install.ExePath);
+            LiveOwnershipJournal.Record(process, request.Install.ExePath);
 
             Report(request, JobStage.WaitingForLive);
             var mainWindow = await WaitForMainWindowAsync(process, request, cancellationToken).ConfigureAwait(false);
@@ -133,7 +133,11 @@ public sealed class LiveAutomationRunner : ISeparator
             Report(request, JobStage.OpeningProject);
             await WaitForSetLoadedAsync(process, mainWindow, request, cancellationToken).ConfigureAwait(false);
             setLoaded = true;
-            LiveLaunchRecord.Clear();
+
+            // The provenance entry stays for as long as this run is driving the process. Clearing
+            // it here - which is what the single-record model did the moment the set had loaded -
+            // made the Live this run had launched answer "not ours" to every later question about
+            // it, and an unattributed Live is one a takeover has to refuse.
 
             Report(request, JobStage.SelectingClip);
             mainWindow = SelectClip(process, mainWindow, spec, request);
@@ -184,6 +188,20 @@ public sealed class LiveAutomationRunner : ISeparator
             CaptureDiagnostic(process, request, ex.Kind.ToString());
             return SeparationOutcome.Failure(ex.Kind, ex.Message);
         }
+        catch (LiveTakeoverRefusedException ex)
+        {
+            // A refusal on purpose: Live's sessions were left exactly as they were. It is named so
+            // it never shares a row with an unexpected fault, and the batch pauses for the same
+            // reason it always did - nothing can proceed while the set is held open.
+            //
+            // The reason code travels with it, because "not ours to touch" and "ours, but its work
+            // could not be saved" are different sentences to show the operator and different legs
+            // for a harness to count.
+            _log.Warn($"takeover refused [{ex.ReasonCode}] for '{ex.SessionTitle}': {ex.Message}", request.Job);
+            if (_inputAudit.Summary() is { } refused) _log.Warn(refused, request.Job);
+            CaptureDiagnostic(process, request, "takeover-refused");
+            return SeparationOutcome.Refusal(ErrorKind.LiveTakeoverRefused, ex.Message, ex.Reason);
+        }
         catch (Exception ex)
         {
             _log.Error($"unexpected automation failure: {ex}", request.Job);
@@ -192,12 +210,13 @@ public sealed class LiveAutomationRunner : ISeparator
         }
         finally
         {
-            // An aborted launch must not leave a Live behind that a later run would mistake
-            // for the user's own session.
+            // A launch that aborted before its set loaded is closed here, and its provenance entries
+            // are dropped once the processes they name are gone. An entry for a Live that is still
+            // running is kept: that is what lets the next run name it as ours instead of guessing.
             if (process is not null && !setLoaded)
             {
                 await CloseLiveAsync(process, CancellationToken.None).ConfigureAwait(false);
-                LiveLaunchRecord.Clear();
+                LiveOwnershipJournal.Prune();
             }
 
             process?.Dispose();
@@ -205,13 +224,16 @@ public sealed class LiveAutomationRunner : ISeparator
     }
 
     // ------------------------------------------------------------------
-    // Preflight: take whatever Live instances exist off the machine
+    // Preflight: get the machine into a state this run may launch Live in
     // ------------------------------------------------------------------
 
     /// <summary>
-    /// A run needs Live to itself, so any Live that is already open is saved and closed here.
-    /// Refusing to start was the previous behaviour, and it turned one abandoned launch into a
-    /// queue that could never be resumed; taking over is the version that finishes unattended.
+    /// A run needs Live to itself, so the Live sessions it owns are saved and closed here - and every
+    /// other Live is the reason the run stops.
+    ///
+    /// The earlier version closed whatever it could find, which turned "a Live is running" into
+    /// permission to save and close the user's session. Refusing over it is the behaviour an owner
+    /// asked for; the queue resumes as soon as the desktop has only this run's Live on it.
     /// </summary>
     private async Task ClearLiveAsync(SeparationRequest request, CancellationToken ct)
     {
@@ -658,7 +680,26 @@ public sealed class LiveAutomationRunner : ISeparator
             ? null
             : LiveUi.WaitFor(() => LiveUi.FindClipSlot(root, spec.ClipName), TimeSpan.FromSeconds(5));
 
-        if (clip is not null && LiveUi.TryClick(clip))
+#if STEMFORGE_TEST_HOOKS
+        // The one point at which a validation leg can make a covered target certain: the slot has been
+        // found, the guard that decides the rest of the stage is asked on the next line, and nothing has
+        // been clicked yet. It cannot sit before the search - raising this window collapses the very
+        // accessibility subtree the search reads, so a leg staged earlier resolves no slot and the
+        // guard is never asked at all. Compiled out of every build not made for a leg, so a normal run
+        // never puts this window in front of anything - a person doing that is the only other way the
+        // state occurs, and that is what this hook replaces rather than what it imitates.
+        var staged = OcclusionStaging.Stage(new OwnWindowStaging(), OcclusionStaging.Armed());
+        if (staged.Result == OcclusionStaging.Outcome.Staged) _log.Info(staged.Sentence, request.Job);
+        else if (staged.Result != OcclusionStaging.Outcome.NotArmed)
+            _log.Warn($"this leg is not staged: {staged.Sentence}", request.Job);
+#endif
+
+        // Whether this click would land on Live at all is asked before the pointer moves, not after.
+        // Pressing first meant that a point covered by our own window was clicked into once, blindly,
+        // before the coordinate path - which is the path that knows how to uncover it - was reached.
+        var blocker = clip is null ? null : LiveUi.ClickRefusalReason(clip);
+
+        if (clip is not null && blocker is null && LiveUi.TryClick(clip))
         {
             _log.Info($"clicked the clip slot '{LiveUi.Name(clip)}' to select it", request.Job);
 
@@ -681,10 +722,16 @@ public sealed class LiveAutomationRunner : ISeparator
             return mainWindow;
         }
 
-        // One trip across the tree serves both questions: what to say about the slot that could not
-        // be clicked, and which rectangle Live reported for it. Reading twice would ask Live for the
-        // same 4000-element walk in the middle of a run that is already waiting on it.
-        var lookup = LiveUi.LookupClipSlot(mainWindow, spec.ClipName);
+        // What to say about the slot that is missing, and which rectangle Live reported for the slot
+        // that is not, are two different questions and only one of them needs a walk. Re-walking here to
+        // aim the coordinate click is measured against Live 12.3.2: by this point our own window can be
+        // in front of Live, and Live answers a covered session with 73 elements instead of 588 - no
+        // slot at all, so the refusal the leg exists to test is never reached and the run reports the
+        // clip as missing. The element the search resolved while Live was visible is the honest thing
+        // to aim from, and it still reports its rectangle.
+        var lookup = clip is null
+            ? LiveUi.LookupClipSlot(mainWindow, spec.ClipName)
+            : LiveUi.LookupFromElement(clip, spec.ClipName, mainWindow);
 
         if (clip is null)
         {
@@ -698,7 +745,8 @@ public sealed class LiveAutomationRunner : ISeparator
         {
             // A different failure and a different sentence: here the tree was read and the slot was in
             // it, so the only complaint is that the click was refused.
-            _inputAudit.Record("element-click-refused", $"'{LiveUi.Name(clip)}' was found and not clickable");
+            _inputAudit.Record("element-click-refused",
+                $"'{LiveUi.Name(clip)}' was found and not clickable ({blocker ?? "refused at the instant of the click"})");
             _log.Warn($"the clip slot for '{spec.ClipName}' is in Live's tree, named " +
                       $"'{LiveUi.Name(clip)}', but clicking it was refused; a coordinate click follows",
                       request.Job);
@@ -739,16 +787,23 @@ public sealed class LiveAutomationRunner : ISeparator
         _log.Info(decision.Explanation, request.Job);
         _log.Info($"selecting clip by clicking {at.X},{at.Y}", request.Job);
 
-        // Re-verified inside the guard, and that is the point: Live was focused above, then UI
-        // Automation spent up to five seconds looking for the slot, and whatever the user focused in
-        // those seconds is what an unguarded click at these coordinates would have pressed.
-        var click = GuardedInput.Click(mainWindow, at, "selected the clip slot");
+        // Asked before anything is pressed, and that is the point. This used to click first and read
+        // the refusal afterwards, so a point covered by our own window cost a real click into that
+        // window before recovery was considered at all. Live was focused above, UI Automation spent up
+        // to five seconds looking for the slot, and whatever the user focused during that time is what
+        // a blind press here would have pressed - so the guard is asked again inside the send as well.
+        var reason = GuardedInput.RefusalReason(mainWindow, at);
+
+        var click = reason is null
+            ? GuardedInput.Click(mainWindow, at, "selected the clip slot")
+            : GuardedInput.Refused(reason, mainWindow, at);
+
         _inputAudit.Record(click);
 
         // There is one obstruction this run is allowed to remove, and it is the one that killed Run A:
         // our own window standing where the clip is. The guard was right to refuse - the click really
         // would have landed on us - so the answer is to move, not to loosen the guard.
-        if (!click.Injected && click.Reason == GuardedInput.CoveredAtTheTargetPoint)
+        if (click.Reason == GuardedInput.CoveredAtTheTargetPoint)
             click = TryClickWithOursOutOfTheWay(mainWindow, at, rect, click, request);
 
         if (!click.Injected)
@@ -761,14 +816,16 @@ public sealed class LiveAutomationRunner : ISeparator
     }
 
     /// <summary>
-    /// Moves our own window clear of <paramref name="at"/>, clicks once more, and puts the window back.
+    /// Hands the covered point to <see cref="OcclusionRecovery"/>, with this run's Win32 calls as the
+    /// surface it works through.
     ///
-    /// Three rules hold it in. The retry happens only when the hit test says the covering window
-    /// belongs to this process - another application's window is not ours to shove aside, and moving
-    /// for it would uncover nothing. The second click goes through the same guard, so a move that did
-    /// not clear the point is refused again rather than sent blind. And the restore sits in a
-    /// <c>finally</c>, because a stage that throws while our window is parked at a screen edge leaves
-    /// somebody else with a desktop they did not arrange.
+    /// Three rules hold the sequence in, and they are the recovery's, not this file's. The retry
+    /// happens only when the hit test says the covering window belongs to this process - another
+    /// application's window is not ours to shove aside, and moving for it would uncover nothing. The
+    /// second click goes through the same guard, so a move that did not clear the point is refused
+    /// again rather than sent blind. And the restore sits in a <c>finally</c>, because a stage that
+    /// throws while our window is parked at a screen edge leaves somebody else with a desktop they did
+    /// not arrange.
     ///
     /// Returns the refusal unchanged when the profile says not to move: a supervised leg watches the
     /// pointer and wants to see the decision, not the dodge.
@@ -780,86 +837,130 @@ public sealed class LiveAutomationRunner : ISeparator
         InjectionResult refused,
         SeparationRequest request)
     {
-        var covering = GuardedInput.RootOf(
+        return OcclusionRecovery.TryClick(
+            new LiveClearance(this, mainWindow, at, request),
+            at,
+            refused,
+            liveRect,
+            WindowControl.GetMainWindowTitle(Process.GetCurrentProcess()),
+            _ownProcessId,
+            _profile.MoveOurWindowForClicks,
+            info => _log.Info(info, request.Job),
+            warn => _log.Warn(warn, request.Job));
+    }
+
+    /// <summary>
+    /// The physical half of the recovery for one Live window and one click point: what the desktop
+    /// answers and what it is asked to do. Nothing here decides anything - the decisions are
+    /// <see cref="SelfOcclusion"/>'s and the guard's.
+    /// </summary>
+    private sealed class LiveClearance
+        : OcclusionRecovery.ISurface
+    {
+        private readonly LiveAutomationRunner _runner;
+        private readonly IntPtr _mainWindow;
+        private readonly System.Drawing.Point _at;
+        private readonly SeparationRequest _request;
+
+        public LiveClearance(
+            LiveAutomationRunner runner, IntPtr mainWindow, System.Drawing.Point at, SeparationRequest request)
+        {
+            _runner = runner;
+            _mainWindow = mainWindow;
+            _at = at;
+            _request = request;
+        }
+
+        public IntPtr WindowCovering(System.Drawing.Point at) => GuardedInput.RootOf(
             NativeMethods.WindowFromPoint(new NativeMethods.POINT { X = at.X, Y = at.Y }));
-        if (covering == IntPtr.Zero) return refused;
 
-        var ourRect = WindowControl.GetRect(covering);
-        if (ourRect is null)
+        public WindowRect? RectOf(IntPtr window) => WindowControl.GetRect(window);
+
+        public uint ProcessIdOf(IntPtr window)
         {
-            _log.Info("the window on top of that point could not be measured; still refusing", request.Job);
-            return refused;
+            NativeMethods.GetWindowThreadProcessId(window, out var coveringPid);
+            return coveringPid;
         }
 
-        NativeMethods.GetWindowThreadProcessId(covering, out var coveringPid);
-        var coveringTitle = WindowControl.GetTitle(covering);
-        var ourTitle = WindowControl.GetMainWindowTitle(Process.GetCurrentProcess());
+        public string TitleOf(IntPtr window) => WindowControl.GetTitle(window);
 
-        var decision = SelfOcclusion.Decide(
-            refused.Reason, coveringTitle, ourTitle, liveRect, ourRect);
+        public bool TryMove(IntPtr window, WindowRect to, out WindowRect whereItLanded) =>
+            WindowControl.TryMove(window, to, out whereItLanded);
 
-        if (!_profile.MoveOurWindowForClicks)
+        public void FocusTarget() => _runner.FocusLive(_mainWindow);
+
+        public InjectionResult RetryClick()
         {
-            _log.Info($"would move our own window off the clip point, but MoveOurWindowForClicks is " +
-                      $"off in ui-profile.json; refusing as the guard said ({decision.Reason})", request.Job);
-            return refused;
-        }
-
-        if (decision.Outcome != SelfOcclusion.Outcome.Move)
-        {
-            _log.Info($"not moving any window: {decision.Reason}", request.Job);
-            return refused;
-        }
-
-        // The process id is the proof; the title test above is the second opinion. Both have to agree
-        // that the window on top of Live is the one this process is asking to move.
-        if (coveringPid != (uint)_ownProcessId)
-        {
-            _log.Info($"'{coveringTitle}' has our window's title but belongs to another process; " +
-                      "not moving it", request.Job);
-            return refused;
-        }
-
-        var plan = SelfOcclusion.MakePlan(covering, ourRect, at);
-        if (plan is null)
-        {
-            _log.Info("our window does not reach the click point after all; still refusing", request.Job);
-            return refused;
-        }
-
-        if (!WindowControl.TryMove(covering, plan.MovedTo, out var landed))
-        {
-            _log.Warn($"move did not clear the point; still refusing (asked for " +
-                      $"{plan.MovedTo.X},{plan.MovedTo.Y}, the window is at {landed.X},{landed.Y})", request.Job);
-            WindowControl.TryMove(covering, plan.Saved, out _);
-            return refused;
-        }
-
-        _log.Info($"moved the Skeer autoSTEM window off Live's click target (restored after the " +
-                  $"stage): to {plan.MovedTo.X},{plan.MovedTo.Y} to clear the click at {at.X},{at.Y}",
-                  request.Job);
-
-        try
-        {
-            // Live has to be brought forward again: moving our window aside does not hand the
-            // foreground back to Live, and the guard asks for the foreground as well as the point.
-            FocusLive(mainWindow);
-
-            var retry = GuardedInput.Click(mainWindow, at, "selected the clip slot after moving our window");
-            _inputAudit.Record(retry);
+            var retry = GuardedInput.Click(
+                _mainWindow, _at, "selected the clip slot after moving our window");
+            _runner._inputAudit.Record(retry);
 
             if (!retry.Injected)
-                _log.Warn($"move did not clear the point; still refusing - it {retry.Sentence}", request.Job);
+                _runner._log.Warn(
+                    $"move did not clear the point; still refusing - it {retry.Sentence}", _request.Job);
 
             return retry;
         }
-        finally
+
+#if STEMFORGE_TEST_HOOKS
+        /// <summary>
+        /// A validation leg's stop, and the only way this stage can be made to fail on purpose.
+        ///
+        /// Two keys turn it, and a normal build has neither of them: the code is compiled in only for
+        /// a build given <c>-p:SkeerTestHooks=true</c>, and it answers anything but <c>null</c> only when
+        /// the launching environment names the leg's point. There is nothing in settings.json,
+        /// ui-profile.json or the command line for an operator to set, which is what makes the hook
+        /// narrow rather than a feature.
+        /// </summary>
+        public InjectionResult? ControlledFailureAfterMove()
         {
-            if (!WindowControl.TryMove(covering, plan.Saved, out _))
-                _log.Warn($"the Skeer autoSTEM window could not be put back at " +
-                          $"{plan.Saved.X},{plan.Saved.Y} - it is where the click left it", request.Job);
+            if (Environment.GetEnvironmentVariable("STEMFORGE_CONTROLLED_OCCLUSION_FAILURE")
+                != "after-move")
+                return null;
+
+            return new InjectionResult(
+                InjectionOutcome.Refused,
+                GuardedInput.ControlledTestFailure,
+                $"the leg asked this stage to stop after the move, at {_at.X},{_at.Y} - " +
+                "nothing was focused and nothing was clicked");
         }
+#else
+        /// <summary>
+        /// The answer every build that was not made for a validation leg gives: there is no hook here.
+        /// </summary>
+        public InjectionResult? ControlledFailureAfterMove() => null;
+#endif
     }
+
+#if STEMFORGE_TEST_HOOKS
+    /// <summary>
+    /// The staging hook's whole view of the desktop: the window this process itself owns, and the one
+    /// raise it may ask for. It has no way to name another application's window, because every member
+    /// starts from this process's own main window rather than from a handle a caller supplies - which
+    /// is what keeps a leg that stages a window from being a leg that manipulates a desktop.
+    /// </summary>
+    private sealed class OwnWindowStaging : OcclusionStaging.ISurface
+    {
+        public IntPtr OwnMainWindow => Process.GetCurrentProcess().MainWindowHandle;
+
+        public uint ProcessIdOf(IntPtr window)
+        {
+            NativeMethods.GetWindowThreadProcessId(window, out var ownerPid);
+            return ownerPid;
+        }
+
+        public WindowRect? RectOf(IntPtr window) => WindowControl.GetRect(window);
+
+        public string TitleOf(IntPtr window) => WindowControl.GetTitle(window);
+
+        /// <summary>
+        /// Strict, because the point of staging is that this exact window ends up on top of the target.
+        /// A sibling window of the same process taking the foreground is Live being Live, and it says
+        /// nothing about whether the click point is covered by us.
+        /// </summary>
+        public bool Raise(IntPtr window) => WindowControl.TryActivateAndReport(window).TargetIsForeground;
+    }
+#endif
 
     /// <summary>How many times the command is offered to Live before the run calls it impossible.</summary>
     private const int SeparateStemsAttempts = 3;

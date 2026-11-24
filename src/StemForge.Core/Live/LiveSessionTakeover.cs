@@ -9,31 +9,65 @@ using StemForge.Core.Support;
 namespace StemForge.Core.Live;
 
 /// <summary>An Ableton Live instance that is running right now.</summary>
-public sealed record RunningLiveSession(int ProcessId, string Title, LiveSessionKind Kind)
+/// <param name="Ownership">
+/// Who started it, which is what decides whether anything may be sent to it.
+/// <see cref="LiveSessionKind"/> describes what is open in the window; this describes whose process
+/// it is, and the two are not the same question - a user can open their own set in an instance we
+/// launched, and a Live we have no provenance for is not ours however its title reads.
+/// </param>
+public sealed record RunningLiveSession(
+    int ProcessId,
+    string Title,
+    LiveSessionKind Kind,
+    LiveOwnership Ownership = LiveOwnership.Unknown)
 {
+    /// <summary>Whether this run may save, close or terminate that session. Only its own launch.</summary>
+    public bool MayTakeOver => Ownership == LiveOwnership.ThisRun;
+
     /// <summary>How the session is described to the user before anything is closed.</summary>
     public string Description => string.IsNullOrWhiteSpace(Title)
         ? $"a Live window that is still opening (pid {ProcessId})"
         : $"\"{Title}\" (pid {ProcessId})";
+
+    /// <summary>How the session is described when nothing was touched, which is the refusal case.</summary>
+    public string LeftAloneDescription => $"{Description}, {Ownership}";
 }
 
 /// <summary>
-/// Thrown when a Live session must not be closed because its unsaved work could not be saved.
-/// The message is written for the user: it names the session and says nothing was closed.
+/// Thrown when a Live session must not be taken over - either because its unsaved work could not be
+/// saved, or because the session is not this run's to touch. The message is written for the user: it
+/// names the session and says nothing was closed.
 /// </summary>
 /// <remarks>
 /// <see cref="LiveSessionTakeover.CloseAllAsync"/> throws this instead of returning a count, so a
 /// caller that is about to launch its own Live cannot ignore the refusal and start a second
-/// instance on top of somebody's open set. The run's generic failure path pauses the batch and
-/// shows the message, which is the behaviour a refusal needs.
+/// instance on top of somebody's open set. <see cref="LiveAutomationRunner"/> catches it under its
+/// own name (<see cref="StemForge.Core.Models.ErrorKind.LiveTakeoverRefused"/>) and pauses the batch
+/// with the message shown, which is the behaviour a refusal needs; it is no longer swept into the
+/// generic unexpected-failure path.
+///
+/// <see cref="Reason"/> is what keeps the four different "no" answers distinguishable all the way
+/// into the queue file, the run log and the CLI line: the kind is one value because an old queue row
+/// has to keep parsing, and the reason is what tells the operator which of the two sentences to act on.
 /// </remarks>
 public sealed class LiveTakeoverRefusedException : Exception
 {
-    public LiveTakeoverRefusedException(string sessionTitle, string message) : base(message) =>
+    public LiveTakeoverRefusedException(
+        string sessionTitle,
+        string message,
+        TakeoverRefusalReason reason = TakeoverRefusalReason.UnsavedWork) : base(message)
+    {
         SessionTitle = sessionTitle;
+        Reason = reason;
+    }
 
     /// <summary>The window title of the session that was left open.</summary>
     public string SessionTitle { get; }
+
+    public TakeoverRefusalReason Reason { get; }
+
+    /// <summary>The stable code for the queue, the log and the CLI: see <see cref="TakeoverRefusalReasons.Code"/>.</summary>
+    public string ReasonCode => Reason.Code();
 }
 
 /// <summary>What a save attempt established about the session's set.</summary>
@@ -72,6 +106,9 @@ public enum SaveDialogOutcome
 
     /// <summary>The confirm button was pressed but the dialog stayed up.</summary>
     DialogStillOpen,
+
+    /// <summary>Ownership, process identity, or the dialog generation changed before input.</summary>
+    BoundaryChanged,
 }
 
 /// <summary>One naming attempt: the outcome plus what the automation tree actually offered.</summary>
@@ -86,6 +123,7 @@ public readonly record struct SaveNamingAttempt(SaveDialogOutcome Outcome, strin
         SaveDialogOutcome.NoSaveButton => "no-save-button",
         SaveDialogOutcome.EnterIgnored => "enter-ignored",
         SaveDialogOutcome.DialogStillOpen => "dialog-still-open",
+        SaveDialogOutcome.BoundaryChanged => "boundary-changed",
         _ => "unknown",
     };
 }
@@ -99,12 +137,27 @@ public enum SessionClose
     /// <summary>The session is gone and its work is safe.</summary>
     Closed,
 
-    /// <summary>The session holds unsaved work that could not be saved; it was left open.</summary>
+    /// <summary>
+    /// The session was left exactly as it was and the run stopped. Either it is not ours to touch -
+    /// see <see cref="LiveOwnership"/> - or it holds unsaved work that could not be saved.
+    /// </summary>
     Refused,
 }
 
-/// <summary>The result of trying to take over one session.</summary>
-public sealed record SessionCloseResult(SessionClose Outcome, SaveState Save, string Title, string Message)
+/// <summary>
+/// How an attempt to take over one session ended.
+/// </summary>
+/// <param name="Reason">
+/// Why, when the outcome is <see cref="SessionClose.Refused"/>: the ownership preflight and the
+/// unsaved-work safeguard are different answers with different fixes, and a V4 leg must be able to
+/// tell which one it got. Null when nothing was refused.
+/// </param>
+public sealed record SessionCloseResult(
+    SessionClose Outcome,
+    SaveState Save,
+    string Title,
+    string Message,
+    TakeoverRefusalReason? Reason = null)
 {
     public bool Closed => Outcome is SessionClose.Closed or SessionClose.AlreadyGone;
 }
@@ -146,11 +199,14 @@ public interface ITakeoverActions
     /// <summary>Asks the window to close the way its title-bar X would.</summary>
     void RequestClose(IntPtr main);
 
-    /// <summary>Whether the session process is still running.</summary>
-    bool IsSessionAlive(int processId);
+    /// <summary>Re-reads PID, UTC start ticks and executable path before classifying the process.</summary>
+    TakeoverProcessStatus GetStatus(TakeoverProcessIdentity identity);
 
-    /// <summary>Ends the process and everything it started.</summary>
-    void Terminate(int processId);
+    /// <summary>Re-resolves launch provenance rather than trusting the caller's earlier answer.</summary>
+    LiveOwnership OwnershipOf(int processId);
+
+    /// <summary>Terminates only the same owned process identity, rechecked on one held handle.</summary>
+    bool TryTerminate(TakeoverProcessIdentity identity);
 }
 
 /// <summary>The real actions: the ones that touch Live, the desktop and the process table.</summary>
@@ -174,13 +230,73 @@ public sealed class LiveTakeoverActions : ITakeoverActions
 
     public void RequestClose(IntPtr main) => CloseRequest.CloseWindow(main);
 
-    public bool IsSessionAlive(int processId) => LiveProcessWindows.IsAlive(processId);
-
-    public void Terminate(int processId)
+    public TakeoverProcessStatus GetStatus(TakeoverProcessIdentity identity)
     {
-        using var proc = Process.GetProcessById(processId);
-        proc.Kill(entireProcessTree: true);
-        proc.WaitForExit(5000);
+        Process process;
+        try
+        {
+            process = Process.GetProcessById(identity.ProcessId);
+        }
+        catch (ArgumentException)
+        {
+            return TakeoverProcessStatus.Exited;
+        }
+
+        using (process)
+        {
+            try
+            {
+                if (process.HasExited) return TakeoverProcessStatus.Exited;
+                return ReadIdentity(process) == identity
+                    ? TakeoverProcessStatus.AliveAndExpected
+                    : TakeoverProcessStatus.IdentityMismatch;
+            }
+            catch (InvalidOperationException)
+            {
+                return TakeoverProcessStatus.Exited;
+            }
+            catch
+            {
+                return TakeoverProcessStatus.IdentityMismatch;
+            }
+        }
+    }
+
+    public LiveOwnership OwnershipOf(int processId) => LiveOwnershipJournal.Resolve(processId);
+
+    public bool TryTerminate(TakeoverProcessIdentity identity)
+    {
+        try
+        {
+            using var process = Process.GetProcessById(identity.ProcessId);
+            if (process.HasExited || ReadIdentity(process) != identity) return false;
+            if (OwnershipOf(identity.ProcessId) != LiveOwnership.ThisRun) return false;
+            if (ReadIdentity(process) != identity) return false;
+
+            process.Kill(entireProcessTree: true);
+            process.WaitForExit(5000);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static TakeoverProcessIdentity? ReadIdentity(Process process)
+    {
+        try
+        {
+            if (process.HasExited) return null;
+            var path = process.MainModule?.FileName;
+            if (string.IsNullOrWhiteSpace(path)) return null;
+            return new TakeoverProcessIdentity(
+                process.Id, process.StartTime.ToUniversalTime().Ticks, path);
+        }
+        catch
+        {
+            return null;
+        }
     }
 }
 
@@ -235,14 +351,18 @@ public static class UnsavedWorkPolicy
 }
 
 /// <summary>
-/// Closes every Ableton Live instance so the batch can drive its own.
+/// Saves and closes the Ableton Live sessions this run started, and refuses over every other one.
 ///
 /// Live is single-instance and there is no documented way to hand a set to one that is already
-/// running, so a run has to own the process outright. The contract with the user is therefore
-/// "a run takes over Live", not "a run refuses to start while Live is open" - and taking over
-/// means saving what was open first, because the alternative is losing somebody's afternoon.
+/// running, so a run has to own the process outright. Ownership is therefore decided before any
+/// interaction: a Live this run cannot prove it launched is left alone and the run stops, which
+/// replaces the older contract of "a run takes over Live" that any running process was assumed to
+/// consent to. Saving first still matters - but a successful save was never what made it somebody
+/// else's session, and it is not what makes it ours now.
 ///
-/// Five rules keep this from becoming the thing that hangs or the thing that loses work:
+/// Six rules keep this from becoming the thing that hangs or the thing that loses work:
+///   * ownership is resolved from the launch provenance, not from the process name or the window
+///     title, and gates everything else (<see cref="LiveOwnership"/>);
 ///   * unsaved work is never discarded - a set that cannot be named and saved leaves the session
 ///     open and stops the run (<see cref="UnsavedWorkPolicy"/>);
 ///   * a file dialog is a save opportunity, never an obstacle: it is named and confirmed, and it
@@ -274,16 +394,17 @@ public static class LiveSessionTakeover
 
     public static IReadOnlyList<RunningLiveSession> Detect()
     {
-        var launchedByUs = LiveLaunchRecord.ReadCurrent();
         var sessions = new List<RunningLiveSession>();
 
         foreach (var proc in LiveProcessWindows.FindLiveProcesses())
         {
             using (proc)
             {
+                var ownership = LiveOwnershipJournal.Resolve(proc.Id);
                 var title = WindowControl.GetMainWindowTitle(proc);
-                var kind = LiveSessionClassifier.Classify(title, launchedByUs?.ProcessId == proc.Id);
-                sessions.Add(new RunningLiveSession(proc.Id, title, kind));
+                var kind = LiveSessionClassifier.Classify(
+                    title, ownership is LiveOwnership.ThisRun or LiveOwnership.ThisAppEarlier);
+                sessions.Add(new RunningLiveSession(proc.Id, title, kind, ownership));
             }
         }
 
@@ -291,20 +412,22 @@ public static class LiveSessionTakeover
     }
 
     /// <summary>
-    /// Saves and closes every running Live. Returns how many are gone.
+    /// Takes down the Live sessions this run started, and refuses over every other Live it finds.
+    /// Returns how many are gone.
     ///
-    /// A session that cannot be reached is logged and skipped, because the caller is about to
-    /// launch its own Live and a stale instance is a visible problem, not a silent one. A session
-    /// whose unsaved work cannot be saved is different: it is not skipped, because the caller must
-    /// not go on to launch a second Live on top of it, so this ends with
-    /// <see cref="LiveTakeoverRefusedException"/> and the run stops with an actionable message.
+    /// Every running process is asked who owns it before anything is done to it, so a sweep of the
+    /// process table is a census rather than an authorisation. A session that cannot be reached is
+    /// logged and skipped, because the caller is about to launch its own Live and a stale instance is
+    /// a visible problem, not a silent one. A session that must not be touched is different: it is
+    /// not skipped, because the caller must not go on to launch a second Live on top of it, so this
+    /// ends with <see cref="LiveTakeoverRefusedException"/> and the run stops with an actionable
+    /// message naming the reason.
     /// </summary>
     public static async Task<int> CloseAllAsync(RunLog log, Job? job = null, CancellationToken ct = default)
     {
         var running = LiveProcessWindows.FindLiveProcesses();
         if (running.Count == 0) return 0;
 
-        var launchedByUs = LiveLaunchRecord.ReadCurrent();
         var closed = 0;
         var refused = new List<SessionCloseResult>();
 
@@ -315,7 +438,7 @@ public static class LiveSessionTakeover
                 try
                 {
                     var result = await CloseSessionAsync(
-                        proc, launchedByUs?.ProcessId == proc.Id, log, job, ct).ConfigureAwait(false);
+                        proc, LiveOwnershipJournal.Resolve(proc.Id), log, job, ct).ConfigureAwait(false);
 
                     if (result.Outcome == SessionClose.Closed) closed++;
                     else if (result.Outcome == SessionClose.Refused) refused.Add(result);
@@ -333,12 +456,13 @@ public static class LiveSessionTakeover
 
         if (refused.Count > 0)
         {
-            // The launch record is kept: it still attributes the process that is running.
+            // The provenance entries are kept: they still attribute the processes that are running.
             var first = refused[0];
-            throw new LiveTakeoverRefusedException(first.Title, first.Message);
+            throw new LiveTakeoverRefusedException(
+                first.Title, first.Message, first.Reason ?? TakeoverRefusalReason.UnsavedWork);
         }
 
-        LiveLaunchRecord.Clear();
+        LiveOwnershipJournal.Prune();
         log.Info($"took over {closed} of {running.Count} Ableton Live session(s)", job);
         return closed;
     }
@@ -351,157 +475,383 @@ public static class LiveSessionTakeover
     /// </summary>
     public static async Task<bool> CloseAsync(Process proc, RunLog log, Job? job = null, CancellationToken ct = default)
     {
-        var launchedByUs = LiveLaunchRecord.ReadCurrent()?.ProcessId == proc.Id;
-        var result = await CloseSessionAsync(proc, launchedByUs, log, job, ct).ConfigureAwait(false);
+        var result = await CloseSessionAsync(
+            proc, LiveOwnershipJournal.Resolve(proc.Id), log, job, ct).ConfigureAwait(false);
 
         if (result.Outcome == SessionClose.Refused) log.Error(result.Message, job);
         return result.Closed;
     }
 
     /// <summary>
-    /// Takes over one session: save if there is anything to save, close it, answer what it puts up
-    /// on the way out, and terminate only what the policy allows. The outcome says which of those
-    /// happened, so the caller never has to infer it from a boolean.
+    /// Take over one session this run has proven it started: save if there is anything to save, close
+    /// it, answer what it puts up on the way out, and terminate only what the policy allows. The
+    /// outcome says which of those happened, so the caller never has to infer it from a boolean.
+    ///
+    /// Ownership is the first thing decided and the only thing that decides whether anything else
+    /// happens. A session that is not <see cref="LiveOwnership.ThisRun"/> returns before its window is
+    /// waited for, so no activation, keystroke, close request or kill can reach a Live this run did
+    /// not start - and a successful save is never what authorises the close.
     /// </summary>
+    private sealed record SaveAttempt(
+        SaveState State,
+        string Why,
+        TakeoverRefusalReason? Reason = null,
+        bool Exited = false);
+
+    private sealed record BoundaryReading(
+        TakeoverProcessStatus Status,
+        LiveOwnership Ownership,
+        WindowCensus? Census,
+        WindowInstance? Main,
+        TakeoverRefusalReason? Refusal,
+        string? Detail);
+
+    private sealed record PromptWaitResult(
+        bool Exited,
+        SaveState Save,
+        TakeoverRefusalReason? Reason,
+        string? Detail);
+
     public static async Task<SessionCloseResult> CloseSessionAsync(
         Process proc,
-        bool launchedByUs,
+        LiveOwnership ownership,
         RunLog log,
         Job? job,
         CancellationToken ct,
         ITakeoverActions? actions = null,
-        TakeoverTiming? timing = null)
+        TakeoverTiming? timing = null,
+        ITakeoverWindowObserver? windows = null)
     {
         actions ??= LiveTakeoverActions.Instance;
         timing ??= TakeoverTiming.Default;
-
-        if (!actions.IsSessionAlive(proc.Id))
-            return new SessionCloseResult(SessionClose.AlreadyGone, SaveState.NoUnsavedChanges, string.Empty,
-                "the process had already exited");
+        windows ??= new LiveTakeoverWindowObserver();
 
         var title = WindowControl.GetMainWindowTitle(proc);
-        var kind = LiveSessionClassifier.Classify(title, launchedByUs);
-        var session = new RunningLiveSession(proc.Id, title, kind);
+        var kind = LiveSessionClassifier.Classify(
+            title, ownership is LiveOwnership.ThisRun or LiveOwnership.ThisAppEarlier);
+        var session = new RunningLiveSession(proc.Id, title, kind, ownership);
+
+        if (ownership != LiveOwnership.ThisRun)
+        {
+            var reason = ownership.ForOwnership();
+            var leftAlone = new SessionCloseResult(
+                SessionClose.Refused,
+                SaveState.NoUnsavedChanges,
+                title,
+                $"{ownership.RefusalFor(session.Description)} {reason.Guidance()}",
+                reason);
+
+            log.Error($"takeover refused [{reason.Code()}] before any interaction: {leftAlone.Message}", job);
+            return leftAlone;
+        }
+
+        if (actions.OwnershipOf(proc.Id) != LiveOwnership.ThisRun)
+            return RefuseOwnershipChanged(actions.OwnershipOf(proc.Id), title, log, job);
+
+        var identity = CaptureIdentity(proc);
+        if (identity is null)
+            return Refuse(title, SaveState.Failed, TakeoverRefusalReason.InaccessibleIdentity,
+                "the process identity could not be read", log, job);
+
+        var status = actions.GetStatus(identity);
+        if (status == TakeoverProcessStatus.Exited)
+            return new SessionCloseResult(SessionClose.AlreadyGone, SaveState.NoUnsavedChanges, title,
+                "the process had already exited");
+        if (status != TakeoverProcessStatus.AliveAndExpected)
+            return Refuse(title, SaveState.Failed, TakeoverRefusalReason.InaccessibleIdentity,
+                "the process identity did not match PID/start/executable", log, job);
+
         log.Info($"closing Live session: {session.Description}", job);
 
-        var main = await WaitForWindowAsync(proc, timing, actions, ct).ConfigureAwait(false);
+        var reading = await WaitForMainAsync(identity, actions, windows, timing, ct).ConfigureAwait(false);
+        if (reading.Status == TakeoverProcessStatus.Exited)
+            return new SessionCloseResult(SessionClose.AlreadyGone, SaveState.NoUnsavedChanges, title,
+                "the process exited before its main window could be observed");
+        if (reading.Refusal is { } waitingRefusal)
+            return Refuse(title, SaveState.Failed, waitingRefusal, reading.Detail ?? "no safe main window", log, job);
 
-        // Process.MainWindowTitle can come back empty for a window that is right there - it is a
-        // cached answer, and a window parked off screen or one being redrawn reports nothing. The
-        // window itself still knows its name, and the name is what a refusal has to show the user,
-        // so once the handle is found the handle wins.
-        if (main != IntPtr.Zero)
+        var main = reading.Main!;
+        var liveTitle = WindowControl.GetTitle(main.Handle);
+        if (!string.IsNullOrWhiteSpace(liveTitle) && !string.Equals(liveTitle, title, StringComparison.Ordinal))
         {
-            var liveTitle = WindowControl.GetTitle(main);
-            if (!string.IsNullOrWhiteSpace(liveTitle) && !string.Equals(liveTitle, title, StringComparison.Ordinal))
-            {
-                title = liveTitle;
-                kind = LiveSessionClassifier.Classify(title, launchedByUs);
-                session = new RunningLiveSession(proc.Id, title, kind);
-                log.Info($"Live session title read from its window: {session.Description}", job);
-            }
+            title = liveTitle;
+            kind = LiveSessionClassifier.Classify(title, true);
+            session = new RunningLiveSession(proc.Id, title, kind, LiveOwnership.ThisRun);
+            log.Info($"Live session title read from its window: {session.Description}", job);
         }
 
-        SaveState save;
-        string why;
+        var saveAttempt = await SaveOpenSetAsync(
+            proc, identity, main, log, job, actions, windows, timing, ct).ConfigureAwait(false);
+        if (saveAttempt.Exited)
+            return new SessionCloseResult(SessionClose.Closed, saveAttempt.State, title,
+                saveAttempt.State == SaveState.Saved
+                    ? "closed"
+                    : "the process exited while its save state was being established");
+        if (saveAttempt.Reason is { } saveRefusal)
+            return Refuse(title, saveAttempt.State, saveRefusal, saveAttempt.Why, log, job);
 
-        if (main != IntPtr.Zero)
-        {
-            (save, why) = await SaveOpenSetAsync(proc, main, log, job, actions, timing, ct).ConfigureAwait(false);
-        }
-        else if (launchedByUs)
-        {
-            // A window-less process this app started itself cannot be holding the user's work.
-            save = SaveState.NoUnsavedChanges;
-            why = "it is a session this app launched and it has no window of its own";
-            log.Info($"Live (pid {proc.Id}) has no window and was launched by this app; it holds no user work", job);
-        }
-        else if (!HasUnsavedChanges(title))
-        {
-            save = SaveState.NoUnsavedChanges;
-            why = "Live's title carried no unsaved marker";
-        }
-        else
-        {
-            save = SaveState.Failed;
-            why = "the session had no window to save it from";
-        }
+        var save = saveAttempt.State;
+        var why = saveAttempt.Why;
 
         if (!UnsavedWorkPolicy.MayClose(save))
-        {
-            var message = UnsavedWorkPolicy.Refusal(session.Description, why);
-            log.Error(message, job);
-            return new SessionCloseResult(SessionClose.Refused, save, title, message);
-        }
+            return Refuse(title, save, TakeoverRefusalReason.UnsavedWork, why, log, job);
 
-        if (main != IntPtr.Zero)
-        {
-            actions.RequestClose(main);
-        }
-        else
-        {
-            log.Warn($"Live (pid {proc.Id}) has no window to close; it is waited on and then terminated", job);
-        }
+        var baselineGuard = ReadBoundary(identity, main, actions, windows, requireMain: true);
+        if (baselineGuard.Status == TakeoverProcessStatus.Exited)
+            return new SessionCloseResult(SessionClose.Closed, save, title, "closed");
+        if (baselineGuard.Refusal is { } baselineRefusal)
+            return Refuse(title, save, baselineRefusal, baselineGuard.Detail ?? "unsafe close boundary", log, job);
 
-        var wait = await AnswerPromptsAsync(proc, main, title, log, job, save, actions, timing, ct)
-            .ConfigureAwait(false);
+        var baselineReading = await StableBoundaryAsync(identity, main, actions, windows, ct).ConfigureAwait(false);
+        if (baselineReading.Status == TakeoverProcessStatus.Exited)
+            return new SessionCloseResult(SessionClose.Closed, save, title, "closed");
+        if (baselineReading.Refusal is { } stableBaselineRefusal)
+            return Refuse(title, save, stableBaselineRefusal, baselineReading.Detail ?? "unsafe close boundary", log, job);
+
+        var baseline = baselineReading.Census!;
+        var baselineAssessment = TakeoverWindowSafety.Assess(
+            baseline, main, baseline.Windows.Select(w => w.Instance).ToHashSet());
+        if (baselineAssessment.Verdict != WindowSafetyVerdict.Clear)
+            return RefuseWindow(title, save, baselineAssessment.Verdict, baseline.Error, log, job);
+
+        var closeGuard = ReadBoundary(identity, main, actions, windows, requireMain: true);
+        if (closeGuard.Status == TakeoverProcessStatus.Exited)
+            return new SessionCloseResult(SessionClose.Closed, save, title, "closed");
+        if (closeGuard.Refusal is { } closeRefusal)
+            return Refuse(title, save, closeRefusal, closeGuard.Detail ?? "unsafe close boundary", log, job);
+
+        actions.RequestClose(main.Handle);
+
+        var wait = await AnswerPromptsAsync(
+            proc, identity, main, title, log, job, save, baseline.Windows.Select(w => w.Instance).ToHashSet(),
+            actions, windows, timing, ct).ConfigureAwait(false);
 
         if (wait.Exited)
             return new SessionCloseResult(SessionClose.Closed, wait.Save, title, "closed");
+        if (wait.Reason is { } waitingReason)
+            return Refuse(title, wait.Save, waitingReason, wait.Detail ?? "the close was refused", log, job);
 
-        if (wait.Refusal is { } refusal)
-        {
-            var message = UnsavedWorkPolicy.Refusal(session.Description, refusal);
-            log.Error(message, job);
-            return new SessionCloseResult(SessionClose.Refused, SaveState.Failed, title, message);
-        }
+        var finalGuard = ReadBoundary(identity, main, actions, windows, requireMain: true);
+        if (finalGuard.Status == TakeoverProcessStatus.Exited)
+            return new SessionCloseResult(SessionClose.Closed, wait.Save, title, "closed");
+        if (finalGuard.Refusal is { } finalRefusal)
+            return Refuse(title, wait.Save, finalRefusal, finalGuard.Detail ?? "unsafe termination boundary", log, job);
 
-        if (!UnsavedWorkPolicy.MayTerminate(wait.Save))
-        {
-            var message = UnsavedWorkPolicy.TerminateRefusal(proc.Id);
-            log.Error(message, job);
-            return new SessionCloseResult(SessionClose.Refused, wait.Save, title, message);
-        }
+        var finalReading = await StableBoundaryAsync(identity, main, actions, windows, ct).ConfigureAwait(false);
+        if (finalReading.Status == TakeoverProcessStatus.Exited)
+            return new SessionCloseResult(SessionClose.Closed, wait.Save, title, "closed");
+        if (finalReading.Refusal is { } stableFinalRefusal)
+            return Refuse(title, wait.Save, stableFinalRefusal,
+                finalReading.Detail ?? "unsafe termination boundary", log, job);
+
+        var finalCensus = finalReading.Census!;
+        var finalAssessment = TakeoverWindowSafety.Assess(
+            finalCensus, main, finalCensus.Windows.Select(w => w.Instance).ToHashSet());
+        var policyRefusal = TakeoverTerminationPolicy.RefusalFor(wait.Save, finalAssessment.Verdict);
+        if (policyRefusal is { } policyReason)
+            return Refuse(title, wait.Save, policyReason,
+                finalCensus.Error ?? "the final window census is not a clear termination permit", log, job);
+
+        var terminationGuard = ReadBoundary(identity, main, actions, windows, requireMain: true);
+        if (terminationGuard.Status == TakeoverProcessStatus.Exited)
+            return new SessionCloseResult(SessionClose.Closed, wait.Save, title, "closed");
+        if (terminationGuard.Refusal is { } terminationRefusal)
+            return Refuse(title, wait.Save, terminationRefusal,
+                terminationGuard.Detail ?? "unsafe termination boundary", log, job);
 
         log.Warn(UnsavedWorkPolicy.TerminateJustification(proc.Id, wait.Save), job);
+        actions.TryTerminate(identity);
 
-        try
-        {
-            actions.Terminate(proc.Id);
-        }
-        catch (Exception ex)
-        {
-            log.Warn($"Live (pid {proc.Id}) refused to be terminated: {ex.Message}", job);
-        }
+        var after = actions.GetStatus(identity);
+        if (after == TakeoverProcessStatus.Exited)
+            return new SessionCloseResult(SessionClose.Closed, wait.Save, title, "terminated");
+        if (after != TakeoverProcessStatus.AliveAndExpected)
+            return Refuse(title, wait.Save, TakeoverRefusalReason.InaccessibleIdentity,
+                "the process identity changed at termination", log, job);
 
-        return actions.IsSessionAlive(proc.Id)
-            ? new SessionCloseResult(SessionClose.Refused, wait.Save, title,
-                $"Live (pid {proc.Id}) did not close and could not be terminated.")
-            : new SessionCloseResult(SessionClose.Closed, wait.Save, title, "terminated");
+        var finalOwnership = actions.OwnershipOf(proc.Id);
+        if (finalOwnership != LiveOwnership.ThisRun)
+            return RefuseOwnershipChanged(finalOwnership, title, log, job, wait.Save);
+
+        return Refuse(title, wait.Save, TakeoverRefusalReason.SessionWouldNotClose,
+            "the process did not close and could not be terminated", log, job);
     }
 
-    /// <summary>
-    /// The window to save into, if Live shows one. One glance is not enough: Live blanks its title
-    /// bar while a render runs, and the session closed a second after a job failed is the one still
-    /// holding that modal. Terminating a Live that only needed a moment to show its window is what
-    /// put the "Live unexpectedly quit" question in front of the next launch.
-    /// </summary>
-    private static async Task<IntPtr> WaitForWindowAsync(
-        Process proc, TakeoverTiming timing, ITakeoverActions actions, CancellationToken ct)
+    private static TakeoverProcessIdentity? CaptureIdentity(Process process)
+    {
+        try
+        {
+            if (process.HasExited) return null;
+            var path = process.MainModule?.FileName;
+            if (string.IsNullOrWhiteSpace(path)) return null;
+            return new TakeoverProcessIdentity(
+                process.Id, process.StartTime.ToUniversalTime().Ticks, path);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static BoundaryReading ReadBoundary(
+        TakeoverProcessIdentity identity,
+        WindowInstance? expectedMain,
+        ITakeoverActions actions,
+        ITakeoverWindowObserver windows,
+        bool requireMain)
+    {
+        var ownership = actions.OwnershipOf(identity.ProcessId);
+        if (ownership != LiveOwnership.ThisRun)
+            return new BoundaryReading(TakeoverProcessStatus.AliveAndExpected, ownership, null, expectedMain,
+                ownership.ForOwnership(), "ownership changed before interaction");
+
+        var status = actions.GetStatus(identity);
+        if (status != TakeoverProcessStatus.AliveAndExpected)
+            return new BoundaryReading(status, ownership, null, expectedMain,
+                status == TakeoverProcessStatus.IdentityMismatch
+                    ? TakeoverRefusalReason.InaccessibleIdentity
+                    : null,
+                status == TakeoverProcessStatus.IdentityMismatch
+                    ? "process identity did not match PID/start/executable"
+                    : null);
+
+        var census = windows.Observe(identity);
+        if (!census.Complete)
+            return new BoundaryReading(status, ownership, census, expectedMain,
+                TakeoverRefusalReason.AmbiguousDialog, census.Error ?? "window enumeration was incomplete");
+
+        if (expectedMain is not null && !TakeoverWindowSafety.IsExpectedWindow(census, expectedMain))
+            return new BoundaryReading(status, ownership, census, null,
+                TakeoverRefusalReason.InaccessibleIdentity, "the expected main window identity or generation changed");
+
+        var main = expectedMain ?? TakeoverWindowSafety.PickMain(census);
+        if (requireMain && main is null)
+            return new BoundaryReading(status, ownership, census, null,
+                TakeoverRefusalReason.AmbiguousDialog, "no unambiguous main window was observed");
+
+        return new BoundaryReading(status, ownership, census, main, null, null);
+    }
+
+    private static async Task<BoundaryReading> WaitForMainAsync(
+        TakeoverProcessIdentity identity,
+        ITakeoverActions actions,
+        ITakeoverWindowObserver windows,
+        TakeoverTiming timing,
+        CancellationToken ct)
     {
         var deadline = DateTime.UtcNow + timing.WindowGrace;
+        WindowCensus? last = null;
 
         while (DateTime.UtcNow < deadline)
         {
-            if (!actions.IsSessionAlive(proc.Id)) return IntPtr.Zero;
-
-            var main = LiveProcessWindows.MainWindow(proc.Id)?.Handle ?? IntPtr.Zero;
-            if (main != IntPtr.Zero) return main;
+            ct.ThrowIfCancellationRequested();
+            var reading = ReadBoundary(identity, null, actions, windows, requireMain: false);
+            last = reading.Census ?? last;
+            if (reading.Status != TakeoverProcessStatus.AliveAndExpected || reading.Refusal is not null ||
+                reading.Main is not null)
+                return reading;
             await Task.Delay(250, ct).ConfigureAwait(false);
         }
 
-        return IntPtr.Zero;
+        return new BoundaryReading(TakeoverProcessStatus.AliveAndExpected, LiveOwnership.ThisRun,
+            last, null, TakeoverRefusalReason.AmbiguousDialog,
+            "no unambiguous main window appeared during the window grace period");
     }
+
+    private static async Task<BoundaryReading> StableBoundaryAsync(
+        TakeoverProcessIdentity identity,
+        WindowInstance main,
+        ITakeoverActions actions,
+        ITakeoverWindowObserver windows,
+        CancellationToken ct)
+    {
+        var ownership = actions.OwnershipOf(identity.ProcessId);
+        if (ownership != LiveOwnership.ThisRun)
+            return new BoundaryReading(TakeoverProcessStatus.AliveAndExpected, ownership, null, main,
+                ownership.ForOwnership(), "ownership changed before window observation");
+
+        var status = actions.GetStatus(identity);
+        if (status != TakeoverProcessStatus.AliveAndExpected)
+            return new BoundaryReading(status, ownership, null, main,
+                status == TakeoverProcessStatus.IdentityMismatch
+                    ? TakeoverRefusalReason.InaccessibleIdentity
+                    : null,
+                status == TakeoverProcessStatus.IdentityMismatch
+                    ? "process identity did not match PID/start/executable"
+                    : null);
+
+        var first = windows.Observe(identity);
+        await Task.Delay(TimeSpan.FromMilliseconds(150), ct).ConfigureAwait(false);
+
+        ownership = actions.OwnershipOf(identity.ProcessId);
+        if (ownership != LiveOwnership.ThisRun)
+            return new BoundaryReading(TakeoverProcessStatus.AliveAndExpected, ownership, first, main,
+                ownership.ForOwnership(), "ownership changed during window stabilization");
+
+        status = actions.GetStatus(identity);
+        if (status != TakeoverProcessStatus.AliveAndExpected)
+            return new BoundaryReading(status, ownership, first, main,
+                status == TakeoverProcessStatus.IdentityMismatch
+                    ? TakeoverRefusalReason.InaccessibleIdentity
+                    : null,
+                status == TakeoverProcessStatus.IdentityMismatch
+                    ? "process identity changed during window stabilization"
+                    : null);
+
+        var second = windows.Observe(identity);
+        if (!second.Complete)
+            return new BoundaryReading(status, ownership, second, main,
+                TakeoverRefusalReason.AmbiguousDialog, second.Error ?? "window enumeration was incomplete");
+        if (!TakeoverWindowSafety.IsExpectedWindow(second, main))
+            return new BoundaryReading(status, ownership, second, null,
+                TakeoverRefusalReason.InaccessibleIdentity, "the main window identity or generation changed");
+        if (!TakeoverWindowSafety.SameSafetyFacts(first, second))
+            return new BoundaryReading(status, ownership, second, main,
+                TakeoverRefusalReason.AmbiguousDialog, "window census changed during stabilization");
+
+        return new BoundaryReading(status, ownership, second, main, null, null);
+    }
+
+    private static SessionCloseResult RefuseOwnershipChanged(
+        LiveOwnership ownership, string title, RunLog log, Job? job,
+        SaveState save = SaveState.NoUnsavedChanges)
+    {
+        var reason = ownership.ForOwnership();
+        var message = $"{ownership.RefusalFor(title)} {reason.Guidance()}";
+        log.Error($"takeover refused [{reason.Code()}]: {message}", job);
+        return new SessionCloseResult(SessionClose.Refused, save, title, message, reason);
+    }
+
+    private static SessionCloseResult Refuse(
+        string title,
+        SaveState save,
+        TakeoverRefusalReason reason,
+        string detail,
+        RunLog log,
+        Job? job)
+    {
+        var message = reason == TakeoverRefusalReason.UnsavedWork
+            ? UnsavedWorkPolicy.Refusal(title, detail)
+            : $"Live session {title}: nothing was closed; the session was left open and not terminated: " +
+              $"{detail}. {reason.Guidance()}";
+        log.Error($"takeover refused [{reason.Code()}]: {message}", job);
+        return new SessionCloseResult(SessionClose.Refused, save, title, message, reason);
+    }
+
+    private static SessionCloseResult RefuseWindow(
+        string title,
+        SaveState save,
+        WindowSafetyVerdict verdict,
+        string? detail,
+        RunLog log,
+        Job? job) =>
+        Refuse(title, save,
+            verdict == WindowSafetyVerdict.Clear
+                ? TakeoverRefusalReason.AmbiguousDialog
+                : verdict == WindowSafetyVerdict.UnresolvedDialog
+                    ? TakeoverRefusalReason.UnresolvedDialog
+                    : TakeoverRefusalReason.AmbiguousDialog,
+            detail ?? "an unresolved or ambiguous dialog prevents termination", log, job);
 
     // ------------------------------------------------------------------
     // Saving: proving the work is on disk before anything closes
@@ -518,104 +868,170 @@ public static class LiveSessionTakeover
     /// closed, looks exactly like a successful save from the outside. A set with no dialog counts
     /// as saved only when Live cleared its own unsaved marker.
     /// </summary>
-    private static async Task<(SaveState State, string Why)> SaveOpenSetAsync(
+    private static async Task<SaveAttempt> SaveOpenSetAsync(
         Process proc,
-        IntPtr main,
+        TakeoverProcessIdentity identity,
+        WindowInstance main,
         RunLog log,
         Job? job,
         ITakeoverActions actions,
+        ITakeoverWindowObserver windows,
         TakeoverTiming timing,
         CancellationToken ct)
     {
-        var title = WindowControl.GetTitle(main);
+        var title = WindowControl.GetTitle(main.Handle);
 
         if (!HasUnsavedChanges(title))
-            return (SaveState.NoUnsavedChanges, "Live's title carried no unsaved marker");
+            return new SaveAttempt(SaveState.NoUnsavedChanges, "Live's title carried no unsaved marker");
 
-        if (!actions.TryActivateMain(main))
-            return (SaveState.Failed, "the session would not take the foreground, so a save could not be asked for");
+        var beforeActivation = ReadBoundary(identity, main, actions, windows, requireMain: true);
+        if (beforeActivation.Status == TakeoverProcessStatus.Exited)
+            return new SaveAttempt(SaveState.Failed, "the process exited before save", Exited: true);
+        if (beforeActivation.Refusal is { } activationRefusal)
+            return new SaveAttempt(SaveState.Failed, beforeActivation.Detail ?? "unsafe save boundary", activationRefusal);
+
+        var activationCensus = beforeActivation.Census!;
+        var initialAssessment = TakeoverWindowSafety.Assess(
+            activationCensus, main, activationCensus.Windows.Select(w => w.Instance).ToHashSet());
+        if (initialAssessment.Verdict != WindowSafetyVerdict.Clear)
+            return new SaveAttempt(SaveState.Failed, "a dialog already blocks the save request",
+                DialogReason(initialAssessment.Verdict));
+
+        if (!actions.TryActivateMain(main.Handle))
+            return new SaveAttempt(SaveState.Failed,
+                "the session would not take the foreground, so a save could not be asked for");
+
+        var beforeSave = ReadBoundary(identity, main, actions, windows, requireMain: true);
+        if (beforeSave.Status == TakeoverProcessStatus.Exited)
+            return new SaveAttempt(SaveState.Failed, "the process exited before save", Exited: true);
+        if (beforeSave.Refusal is { } saveRefusal)
+            return new SaveAttempt(SaveState.Failed, beforeSave.Detail ?? "unsafe save boundary", saveRefusal);
 
         try
         {
-            // The keystroke is refused unless this session is the window actually in front, and a
-            // refusal is reported the same way a failed save is: nothing that cannot be proven saved
-            // gets closed.
-            var save = actions.RequestSave(main);
+            var save = actions.RequestSave(main.Handle);
             if (!save.Injected)
-                return (SaveState.Failed, $"the save keystroke was refused ({save.Reason}): {save.Detail}");
+                return new SaveAttempt(SaveState.Failed,
+                    $"the save keystroke was refused ({save.Reason}): {save.Detail}");
         }
         catch (Exception ex)
         {
-            return (SaveState.Failed, $"the save keystroke was refused: {ex.Message}");
+            return new SaveAttempt(SaveState.Failed, $"the save keystroke was refused: {ex.Message}");
         }
 
-        var dialog = await WaitForSaveDialogAsync(proc, main, timing, ct).ConfigureAwait(false);
-
-        if (dialog is not null)
-        {
-            var path = RecoveryPath(title, AppPaths.RecoveryRoot, DateTimeOffset.Now);
-            var attempt = TryNameFileDialog(dialog, path);
-
-            log.Info($"save dialog of Live (pid {proc.Id}): reason={attempt.Reason} path=\"{path}\" " +
-                     $"found={attempt.Evidence}", job);
-
-            if (attempt.Outcome != SaveDialogOutcome.Ok)
-                return (SaveState.Failed, $"the save dialog could not be named (reason={attempt.Reason})");
-
-            if (!await WaitForFileAsync(path, timing.SaveCompleteGrace, ct).ConfigureAwait(false))
-                return (SaveState.Failed, $"the save dialog was answered but no file appeared at \"{path}\"");
-
-            log.Info($"wrote the unsaved set to {path}", job);
-            return (SaveState.Saved, $"saved to \"{path}\"");
-        }
-
-        if (await WaitForMarkerClearedAsync(main, timing.SaveCompleteGrace, ct).ConfigureAwait(false))
-        {
-            log.Info($"Live (pid {proc.Id}) saved \"{WindowControl.GetTitle(main)}\" in place", job);
-            return (SaveState.Saved, "saved in place");
-        }
-
-        return (SaveState.Failed, "Ctrl+S raised no dialog and Live still marks the set unsaved");
-    }
-
-    /// <summary>
-    /// Waits for the save dialog that Ctrl+S may raise, or returns null when none does. Only a
-    /// dialog that blocks the session is considered: Live's own windows that do not - the browser,
-    /// preferences - are not a save opportunity, and treating one as a dialog would either refuse
-    /// a takeover or type into a window that has nothing to do with saving.
-    /// </summary>
-    private static async Task<TopLevelWindow?> WaitForSaveDialogAsync(
-        Process proc, IntPtr main, TakeoverTiming timing, CancellationToken ct)
-    {
+        var baseline = beforeSave.Census!.Windows.Select(w => w.Instance).ToHashSet();
         var deadline = DateTime.UtcNow + timing.SaveDialogGrace;
 
         while (DateTime.UtcNow < deadline)
         {
-            foreach (var window in LiveProcessWindows.OtherVisibleWindows(proc.Id, main))
+            ct.ThrowIfCancellationRequested();
+            var reading = ReadBoundary(identity, main, actions, windows, requireMain: true);
+            if (reading.Status == TakeoverProcessStatus.Exited)
+                return new SaveAttempt(SaveState.Failed, "the process exited during save", Exited: true);
+            if (reading.Refusal is { } pollingRefusal)
+                return new SaveAttempt(SaveState.Failed, reading.Detail ?? "unsafe save boundary", pollingRefusal);
+
+            var assessment = TakeoverWindowSafety.Assess(reading.Census!, main, baseline);
+            if (assessment.Verdict == WindowSafetyVerdict.AmbiguousDialog)
+                return new SaveAttempt(SaveState.Failed, "the save dialog state is ambiguous",
+                    TakeoverRefusalReason.AmbiguousDialog);
+
+            var dialog = assessment.Dialogs.FirstOrDefault(d =>
+                d.Verdict is DialogVerdict.FileDialog or DialogVerdict.MessageDialog or DialogVerdict.Unresolved);
+            if (dialog is not null)
             {
-                if (!BlocksSession(main, window)) continue;
-                if (IsFileSaveDialog(window)) return window;
+                if (dialog.Verdict != DialogVerdict.FileDialog)
+                    return new SaveAttempt(SaveState.Failed, "Ctrl+S raised a dialog that is not a file save dialog",
+                        DialogReason(assessment.Verdict));
+
+                var path = RecoveryPath(title, AppPaths.RecoveryRoot, DateTimeOffset.Now);
+                var pollingCensus = reading.Census!;
+                var dialogObservation = pollingCensus.Windows.Single(w => w.Instance == dialog.Window);
+                var nativeDialog = new TopLevelWindow(
+                    dialog.Window.Handle, dialogObservation.Title ?? string.Empty,
+                    dialog.Window.ClassName, dialogObservation.Visible == true);
+                BoundaryReading? denied = null;
+                var attempt = TryNameFileDialog(
+                    nativeDialog,
+                    path,
+                    confirmGrace: null,
+                    mayInteract: () =>
+                    {
+                        var current = ReadInteractionBoundary(identity, main, dialog.Window, actions, windows);
+                        if (current.Status != TakeoverProcessStatus.AliveAndExpected || current.Refusal is not null)
+                        {
+                            denied = current;
+                            return false;
+                        }
+                        return true;
+                    });
+
+                log.Info($"save dialog of Live (pid {proc.Id}): reason={attempt.Reason} path=\"{path}\" " +
+                         $"found={attempt.Evidence}", job);
+
+                if (attempt.Outcome == SaveDialogOutcome.BoundaryChanged)
+                {
+                    if (denied?.Status == TakeoverProcessStatus.Exited)
+                        return new SaveAttempt(SaveState.Failed, "the process exited while naming the save dialog", Exited: true);
+                    return new SaveAttempt(SaveState.Failed, denied?.Detail ?? "the save dialog boundary changed",
+                        denied?.Refusal ?? TakeoverRefusalReason.AmbiguousDialog);
+                }
+                if (attempt.Outcome != SaveDialogOutcome.Ok)
+                    return new SaveAttempt(SaveState.Failed,
+                        $"the save dialog could not be named (reason={attempt.Reason})");
+
+                if (!await WaitForFileAsync(path, timing.SaveCompleteGrace, ct).ConfigureAwait(false))
+                    return new SaveAttempt(SaveState.Failed,
+                        $"the save dialog was answered but no file appeared at \"{path}\"");
+
+                var afterFile = ReadBoundary(identity, main, actions, windows, requireMain: true);
+                if (afterFile.Status == TakeoverProcessStatus.Exited)
+                    return new SaveAttempt(SaveState.Saved,
+                        "the recovery file was written and the process exited before the post-save census", Exited: true);
+                if (afterFile.Refusal is { } afterFileRefusal)
+                    return new SaveAttempt(SaveState.Failed, afterFile.Detail ?? "unsafe save boundary", afterFileRefusal);
+
+                log.Info($"wrote the unsaved set to {path}", job);
+                return new SaveAttempt(SaveState.Saved, $"saved to \"{path}\"");
             }
 
-            await Task.Delay(200, ct).ConfigureAwait(false);
-        }
+            if (!HasUnsavedChanges(WindowControl.GetTitle(main.Handle)))
+            {
+                log.Info($"Live (pid {proc.Id}) saved \"{WindowControl.GetTitle(main.Handle)}\" in place", job);
+                return new SaveAttempt(SaveState.Saved, "saved in place");
+            }
 
-        return null;
-    }
-
-    /// <summary>Waits for Live to drop its own unsaved marker, which is its "written" signal.</summary>
-    private static async Task<bool> WaitForMarkerClearedAsync(IntPtr main, TimeSpan budget, CancellationToken ct)
-    {
-        var deadline = DateTime.UtcNow + budget;
-
-        while (DateTime.UtcNow < deadline)
-        {
-            if (!HasUnsavedChanges(WindowControl.GetTitle(main))) return true;
             await Task.Delay(150, ct).ConfigureAwait(false);
         }
 
-        return !HasUnsavedChanges(WindowControl.GetTitle(main));
+        return new SaveAttempt(SaveState.Failed,
+            "Ctrl+S raised no dialog and Live still marks the set unsaved");
     }
+
+    private static BoundaryReading ReadInteractionBoundary(
+        TakeoverProcessIdentity identity,
+        WindowInstance main,
+        WindowInstance target,
+        ITakeoverActions actions,
+        ITakeoverWindowObserver windows)
+    {
+        var reading = ReadBoundary(identity, main, actions, windows, requireMain: true);
+        if (reading.Status != TakeoverProcessStatus.AliveAndExpected || reading.Refusal is not null)
+            return reading;
+        if (!TakeoverWindowSafety.IsExpectedWindow(reading.Census!, target))
+            return reading with
+            {
+                Main = null,
+                Refusal = TakeoverRefusalReason.InaccessibleIdentity,
+                Detail = "the dialog window identity or generation changed before input",
+            };
+        return reading;
+    }
+
+    private static TakeoverRefusalReason DialogReason(WindowSafetyVerdict verdict) =>
+        verdict == WindowSafetyVerdict.UnresolvedDialog
+            ? TakeoverRefusalReason.UnresolvedDialog
+            : TakeoverRefusalReason.AmbiguousDialog;
 
     private static async Task<bool> WaitForFileAsync(string path, TimeSpan budget, CancellationToken ct)
     {
@@ -639,7 +1055,14 @@ public static class LiveSessionTakeover
     /// is a pattern Invoke or a posted key. A dialog that refuses the value is refused in turn -
     /// typing it would mean the user's own window has to receive keystrokes.
     /// </summary>
-    public static SaveNamingAttempt TryNameFileDialog(TopLevelWindow dialog, string path, TimeSpan? confirmGrace = null)
+    public static SaveNamingAttempt TryNameFileDialog(TopLevelWindow dialog, string path, TimeSpan? confirmGrace = null) =>
+        TryNameFileDialog(dialog, path, confirmGrace, null);
+
+    private static SaveNamingAttempt TryNameFileDialog(
+        TopLevelWindow dialog,
+        string path,
+        TimeSpan? confirmGrace,
+        Func<bool>? mayInteract)
     {
         var root = LiveUi.FromHandle(dialog.Handle);
         if (root is null)
@@ -651,6 +1074,8 @@ public static class LiveSessionTakeover
                        $"buttons=[{string.Join("|", buttons.Select(b => b.Name))}]";
 
         if (edit is null) return new SaveNamingAttempt(SaveDialogOutcome.NoEditControl, evidence);
+        if (mayInteract?.Invoke() == false)
+            return new SaveNamingAttempt(SaveDialogOutcome.BoundaryChanged, evidence);
 
         if (!LiveUi.TrySetValueWithoutTyping(edit, path))
             return new SaveNamingAttempt(SaveDialogOutcome.ValueNotSet, evidence);
@@ -666,12 +1091,16 @@ public static class LiveSessionTakeover
 
         // A pattern Invoke is the dialog's own Save button; it is preferred because the button is
         // named and a named button cannot be the wrong one.
+        if (mayInteract?.Invoke() == false)
+            return new SaveNamingAttempt(SaveDialogOutcome.BoundaryChanged, evidence);
         var invoked = pressable is { } pressed && LiveUi.TryInvokePattern(pressed.Element);
         if (invoked && WaitForDialogClosed(dialog, grace))
             return new SaveNamingAttempt(SaveDialogOutcome.Ok, evidence);
 
         // Enter is the dialog's own default action, posted into its queue. The window is not
         // activated and nothing is clicked: a save must not need the user's screen.
+        if (mayInteract?.Invoke() == false)
+            return new SaveNamingAttempt(SaveDialogOutcome.BoundaryChanged, evidence);
         var posted = InputSimulator.PostKey(dialog.Handle, InputSimulator.VkReturn);
         if (posted && WaitForDialogClosed(dialog, grace))
             return new SaveNamingAttempt(SaveDialogOutcome.Ok, evidence);
@@ -686,132 +1115,146 @@ public static class LiveSessionTakeover
     }
 
     /// <summary>
-    /// Watches the session out the door, answering whatever it puts up on the way.
-    ///
-    /// A file dialog here is a save opportunity and is named, not answered - and it does not spend
-    /// the prompt budget, because that budget exists to bound message boxes, and a bound on saves
-    /// would be a bound on keeping the work.
-    ///
-    /// A message box is answered by <see cref="Press"/>, and that is what the call below with
-    /// <see cref="DiscardLabels"/> does, in this order: it takes the dialog's buttons and looks for
-    /// one whose full label equals a discard label; it posts that button's own first-letter
-    /// accelerator into this dialog's message queue, but only when no other button starts with the
-    /// same letter (<see cref="Automation.DialogKey.ForLabel"/>), and waits two seconds for the
-    /// dialog to go; if that did not take, it raises the dialog and presses the button with a real
-    /// click, which is guarded and re-reads the foreground and the point it lands on
-    /// (<see cref="LiveUi.TryClick"/>), because Live's message boxes ignore a programmatic Invoke
-    /// and that silent non-answer is what used to end in a killed process. If no label matched, or
-    /// neither answer took, it posts Escape instead - which cancels the prompt and leaves the
-    /// dialog for the next poll rather than pressing a button it is not certain of.
-    ///
-    /// A prompt is answered only while the title still says the set is clean. The verdict that
-    /// licenses the discard was proven before the close began, so when a prompt is up the marker
-    /// is read again first: a set that went dirty after entry is work made after the run started,
-    /// and the answer would throw it away on a judgment made before it existed. That prompt is
-    /// left up unanswered and the close is refused, the same outcome any save that cannot be
-    /// proven gets. What an answer was is logged - the label that took it, "Escape", or nothing -
-    /// because "an answer happened" is not auditable against the label list.
-    ///
-    /// What it deliberately never does is press Save, and the reason is not that the answer would
-    /// lose work: it cannot, because this loop is only entered after
-    /// <see cref="UnsavedWorkPolicy.MayClose"/> has accepted the save state, so a session reaching
-    /// this line is one whose set is proven on disk or had nothing unsaved in the first place.
-    /// Clicking Save again would only open another dialog to negotiate with. A prompt that is
-    /// still up when the close budget runs out is not answered by force either: the session's fate
-    /// then goes to <see cref="UnsavedWorkPolicy.MayTerminate"/>, which allows the bounded kill
-    /// for a set proven saved or one with nothing unsaved, and refuses the run for anything else.
+    /// Watches the owned session out the door. Every poll uses a stable, complete census; only
+    /// exact file/message dialog classifications may receive input, and unresolved or ambiguous
+    /// state refuses immediately. A save is not a prompt and never spends the message budget.
     /// </summary>
-    private static async Task<(bool Exited, string? Refusal, SaveState Save)> AnswerPromptsAsync(
+    private static async Task<PromptWaitResult> AnswerPromptsAsync(
         Process proc,
-        IntPtr main,
+        TakeoverProcessIdentity identity,
+        WindowInstance main,
         string sessionTitle,
         RunLog log,
         Job? job,
         SaveState save,
+        IReadOnlySet<WindowInstance> baseline,
         ITakeoverActions actions,
+        ITakeoverWindowObserver windows,
         TakeoverTiming timing,
         CancellationToken ct)
     {
         var deadline = DateTime.UtcNow + timing.CloseBudget;
         var answered = 0;
-        var spentReported = false;
 
         while (DateTime.UtcNow < deadline)
         {
             ct.ThrowIfCancellationRequested();
-            if (!actions.IsSessionAlive(proc.Id)) return (true, null, save);
+            var reading = await StableBoundaryAsync(identity, main, actions, windows, ct).ConfigureAwait(false);
+            if (reading.Status == TakeoverProcessStatus.Exited)
+                return new PromptWaitResult(true, save, null, null);
+            if (reading.Refusal is { } pollingRefusal)
+                return new PromptWaitResult(false, save, pollingRefusal, reading.Detail);
 
-            if (main != IntPtr.Zero)
+            var assessment = TakeoverWindowSafety.Assess(reading.Census!, main, baseline);
+            if (assessment.Verdict == WindowSafetyVerdict.AmbiguousDialog)
+                return new PromptWaitResult(false, save, TakeoverRefusalReason.AmbiguousDialog,
+                    "the close-dialog census is ambiguous");
+
+            var actionable = assessment.Dialogs.Where(d =>
+                d.Verdict is DialogVerdict.FileDialog or DialogVerdict.MessageDialog).ToList();
+            if (actionable.Count == 0)
             {
-                var dialog = LiveProcessWindows.OtherVisibleWindows(proc.Id, main)
-                    .FirstOrDefault(window => BlocksSession(main, window));
+                if (assessment.Verdict != WindowSafetyVerdict.Clear)
+                    return new PromptWaitResult(false, save, TakeoverRefusalReason.UnresolvedDialog,
+                        "the close-dialog census contains an unresolved window");
+            }
+            else
+            {
+                var dialog = actionable[0];
+                var observation = reading.Census!.Windows.Single(w => w.Instance == dialog.Window);
+                var native = new TopLevelWindow(
+                    dialog.Window.Handle, observation.Title ?? string.Empty,
+                    dialog.Window.ClassName, observation.Visible == true);
 
-                if (dialog is not null && IsFileSaveDialog(dialog))
+                if (dialog.Verdict == DialogVerdict.FileDialog)
                 {
-                    var title = WindowControl.GetTitle(main);
+                    var title = WindowControl.GetTitle(main.Handle);
                     if (string.IsNullOrWhiteSpace(title)) title = sessionTitle;
 
                     var path = RecoveryPath(title, AppPaths.RecoveryRoot, DateTimeOffset.Now);
-                    var attempt = TryNameFileDialog(dialog, path);
+                    BoundaryReading? denied = null;
+                    var attempt = TryNameFileDialog(native, path, confirmGrace: null, mayInteract: () =>
+                    {
+                        var current = ReadInteractionBoundary(identity, main, dialog.Window, actions, windows);
+                        if (current.Status != TakeoverProcessStatus.AliveAndExpected || current.Refusal is not null)
+                        {
+                            denied = current;
+                            return false;
+                        }
+                        return true;
+                    });
 
                     log.Info($"save dialog while closing Live (pid {proc.Id}): reason={attempt.Reason} " +
                              $"path=\"{path}\" found={attempt.Evidence}", job);
 
-                    if (attempt.Outcome != SaveDialogOutcome.Ok)
+                    if (attempt.Outcome == SaveDialogOutcome.BoundaryChanged)
                     {
-                        return (false,
-                            $"a save dialog appeared while closing and could not be named (reason={attempt.Reason})",
-                            SaveState.Failed);
+                        if (denied?.Status == TakeoverProcessStatus.Exited)
+                            return new PromptWaitResult(true, save, null, null);
+                        return new PromptWaitResult(false, save,
+                            denied?.Refusal ?? TakeoverRefusalReason.AmbiguousDialog, denied?.Detail);
                     }
+                    if (attempt.Outcome != SaveDialogOutcome.Ok)
+                        return new PromptWaitResult(false, SaveState.Failed, TakeoverRefusalReason.UnsavedWork,
+                            $"a save dialog appeared while closing and could not be named (reason={attempt.Reason})");
 
                     if (!await WaitForFileAsync(path, timing.SaveCompleteGrace, ct).ConfigureAwait(false))
-                    {
-                        return (false,
-                            $"the save dialog that appeared while closing was answered but no file appeared at \"{path}\"",
-                            SaveState.Failed);
-                    }
+                        return new PromptWaitResult(false, SaveState.Failed, TakeoverRefusalReason.UnsavedWork,
+                            $"the save dialog that appeared while closing was answered but no file appeared at \"{path}\"");
 
                     save = SaveState.Saved;
                     log.Info($"Live (pid {proc.Id}) asked to save on the way out; wrote {path} instead of " +
                              $"answering it, which is a save and not a prompt ({timing.MaxPrompts}-prompt budget untouched)", job);
                 }
-                else if (dialog is not null)
+                else
                 {
-                    // The verdict that licenses the discard below was proven before the close
-                    // began, so when a prompt is up the marker is read again first: a set that
-                    // went dirty after entry is work made after the run started, and answering
-                    // the prompt with a discard would throw it away on a judgment made before it
-                    // existed. The prompt is left up, unanswered, and the close is refused - the
-                    // same outcome any save that cannot be proven gets.
-                    if (HasUnsavedChanges(WindowControl.GetTitle(main)))
+                    if (HasUnsavedChanges(WindowControl.GetTitle(main.Handle)))
+                        return new PromptWaitResult(false, SaveState.Failed, TakeoverRefusalReason.UnsavedWork,
+                            "the set went unsaved while the close was running, so the prompt was not answered with a discard");
+
+                    if (answered >= timing.MaxPrompts)
+                        return new PromptWaitResult(false, save, TakeoverRefusalReason.UnresolvedDialog,
+                            $"the close prompt remained after the {timing.MaxPrompts}-prompt budget was exhausted");
+
+                    answered++;
+                    BoundaryReading? denied = null;
+                    var answer = Press(native, DiscardLabels, () =>
                     {
-                        return (false,
-                            "the set went unsaved while the close was running, so the prompt was " +
-                            "not answered with a discard",
-                            SaveState.Failed);
+                        var current = ReadInteractionBoundary(identity, main, dialog.Window, actions, windows);
+                        if (current.Status != TakeoverProcessStatus.AliveAndExpected || current.Refusal is not null)
+                        {
+                            denied = current;
+                            return false;
+                        }
+                        return true;
+                    });
+
+                    if (denied is not null)
+                    {
+                        if (denied.Status == TakeoverProcessStatus.Exited)
+                            return new PromptWaitResult(true, save, null, null);
+                        return new PromptWaitResult(false, save,
+                            denied.Refusal ?? TakeoverRefusalReason.AmbiguousDialog, denied.Detail);
                     }
 
-                    if (answered < timing.MaxPrompts)
-                    {
-                        answered++;
-                        var answer = Press(dialog, DiscardLabels, fallBackToEscape: true);
-                        log.Warn($"Live (pid {proc.Id}) put up '{dialog.Title}' while closing; " +
-                                 $"answered with {(answer is null ? "nothing" : $"\"{answer}\"")} " +
-                                 $"({answered} of {timing.MaxPrompts})", job);
-                    }
-                    else if (!spentReported)
-                    {
-                        spentReported = true;
-                        log.Warn($"Live (pid {proc.Id}) is still asking after {timing.MaxPrompts} answers; " +
-                                 "leaving further questions unanswered", job);
-                    }
+                    log.Warn($"Live (pid {proc.Id}) put up '{native.Title}' while closing; " +
+                             $"answered with {(answer is null ? "nothing" : $"\"{answer}\"")} " +
+                             $"({answered} of {timing.MaxPrompts})", job);
                 }
             }
 
             await Task.Delay(300, ct).ConfigureAwait(false);
         }
 
-        return (!actions.IsSessionAlive(proc.Id), null, save);
+        var status = actions.GetStatus(identity);
+        if (status == TakeoverProcessStatus.Exited) return new PromptWaitResult(true, save, null, null);
+        if (status != TakeoverProcessStatus.AliveAndExpected)
+            return new PromptWaitResult(false, save, TakeoverRefusalReason.InaccessibleIdentity,
+                "process identity changed at the end of the close budget");
+        var ownership = actions.OwnershipOf(proc.Id);
+        return ownership == LiveOwnership.ThisRun
+            ? new PromptWaitResult(false, save, null, null)
+            : new PromptWaitResult(false, save, ownership.ForOwnership(), "ownership changed at the end of the close budget");
     }
 
     // ------------------------------------------------------------------
@@ -874,51 +1317,29 @@ public static class LiveSessionTakeover
     }
 
     /// <summary>
-    /// The window's answer to a message box: the key that reaches the wanted button, then a real
-    /// click on it, then Escape. In that order because the first costs the user nothing - a posted
-    /// key goes into this dialog's queue, needs neither the foreground nor the screen, and cannot
-    /// land in his window the way a click on a modal that never came forward can.
-    ///
-    /// Returns what the answer was: the label of the button that took it, "Escape" when only the
-    /// fallback fired, or null when nothing took. The caller logs it, because "an answer happened"
-    /// is not auditable against the label list.
+    /// Answers a classified message dialog with an exact discard label: first its posted
+    /// accelerator, then a guarded click on that same button. There is no Escape fallback.
     /// </summary>
-    private static string? Press(TopLevelWindow dialog, string[] labels, bool fallBackToEscape)
+    private static string? Press(TopLevelWindow dialog, string[] labels, Func<bool>? mayInteract)
     {
         var root = LiveUi.FromHandle(dialog.Handle);
         IReadOnlyList<DialogButton> buttons =
             root is null ? Array.Empty<DialogButton>() : CollectButtons(root);
 
-        if (Pick(buttons, labels) is { } target)
-        {
-            if (DialogKey.ForLabel(target.Name, buttons.Select(b => b.Name)) is { } key
-                && InputSimulator.PostKey(dialog.Handle, key)
-                && WaitForDialogClosed(dialog, TimeSpan.FromSeconds(2))) return target.Name;
+        if (Pick(buttons, labels) is not { } target) return null;
 
-            // A raised real click, not Invoke: Live's own message boxes answer a click and ignore a
-            // programmatic Invoke without reporting anything wrong. That silent "success" is what
-            // left the save question unanswered for the whole close budget, after which the process
-            // was killed and the crash flag set for the next launch. The click itself re-checks the
-            // foreground and the point it lands on, so a dialog that went behind again between these
-            // two lines is not answered in the user's window.
-            if (WindowControl.TryActivateAndReport(dialog.Handle, attempts: 2).TargetIsForeground
-                && LiveUi.TryClick(target.Element))
-                return target.Name;
-        }
+        if (mayInteract?.Invoke() != false &&
+            DialogKey.ForLabel(target.Name, buttons.Select(b => b.Name)) is { } key &&
+            InputSimulator.PostKey(dialog.Handle, key) &&
+            WaitForDialogClosed(dialog, TimeSpan.FromSeconds(2))) return target.Name;
 
-        if (!fallBackToEscape) return null;
+        if (mayInteract?.Invoke() == false) return null;
 
-        try
-        {
-            WindowControl.Activate(dialog.Handle);
-            GuardedInput.PressKey(dialog.Handle, InputSimulator.VkEscape, "escaped a Live prompt");
-            return "Escape";
-        }
-        catch
-        {
-            // Nothing else to do; the caller's deadline and the policy cover it.
-            return null;
-        }
+        if (WindowControl.TryActivateAndReport(dialog.Handle, attempts: 2).TargetIsForeground &&
+            LiveUi.TryClick(target.Element) &&
+            WaitForDialogClosed(dialog, TimeSpan.FromSeconds(2))) return target.Name;
+
+        return null;
     }
 
     /// <summary>

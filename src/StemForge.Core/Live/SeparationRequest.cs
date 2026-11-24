@@ -33,19 +33,34 @@ public sealed class SeparationRequest
     public string ProjectFilePath => Path.Combine(ProjectFolder, Projects.WorkingProjectBuilder.WorkingProjectFileName);
 }
 
+/// <summary>
+/// What one separation attempt cost the batch.
+/// </summary>
+/// <param name="RefusalCode">
+/// For <see cref="ErrorKind.LiveTakeoverRefused"/> only: the stable reason code from
+/// <see cref="TakeoverRefusalReasons.Code"/>. The kind is one value so an old queue row still
+/// parses; the code is what tells the operator whether to close Live, save a set or wait for the
+/// other run, and it is the difference between an ownership-preflight refusal and the unsaved-work
+/// safeguard a V4 leg is looking for.
+/// </param>
 public sealed record SeparationOutcome(
     bool Success,
     ErrorKind Kind,
     string? Error,
     IReadOnlyDictionary<Stems, string> GeneratedFiles,
     double SeparationSeconds,
-    bool WasCancelled)
+    bool WasCancelled,
+    string? RefusalCode = null)
 {
     public static SeparationOutcome Cancelled(ErrorKind kind, string error) =>
         new(false, kind, error, new Dictionary<Stems, string>(), 0, true);
 
     public static SeparationOutcome Failure(ErrorKind kind, string error, double seconds = 0) =>
         new(false, kind, error, new Dictionary<Stems, string>(), seconds, false);
+
+    public static SeparationOutcome Refusal(
+        ErrorKind kind, string error, TakeoverRefusalReason reason, double seconds = 0) =>
+        new(false, kind, error, new Dictionary<Stems, string>(), seconds, false, reason.Code());
 }
 
 /// <summary>

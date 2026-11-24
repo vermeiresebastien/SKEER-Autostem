@@ -14,4 +14,14 @@
     <EnableDefaultApplicationDefinition>false</EnableDefaultApplicationDefinition>
   </PropertyGroup>
 
+  <!--
+    The controlled-failure hook is compiled in only when this property is passed on the command line
+    (`dotnet build -p:SkeerTestHooks=true`). A normal Release or Debug build does not contain the code
+    at all, so no configuration a person can write - not ui-profile.json, not settings.json - can
+    reach it, and there is nothing for an accidental setting to turn on.
+  -->
+  <PropertyGroup Condition="'$(SkeerTestHooks)' == 'true'">
+    <DefineConstants>$(DefineConstants);STEMFORGE_TEST_HOOKS</DefineConstants>
+  </PropertyGroup>
+
 </Project>

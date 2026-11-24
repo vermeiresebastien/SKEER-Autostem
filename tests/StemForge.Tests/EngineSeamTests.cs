@@ -25,6 +25,7 @@ public sealed class EngineSeamTests
     [InlineData(ErrorKind.LiveErrorDialog)]
     [InlineData(ErrorKind.ClipNotSelected)]
     [InlineData(ErrorKind.AnotherRunnerActive)]
+    [InlineData(ErrorKind.LiveTakeoverRefused)]
     public void OnlyAnEngineThatDrivesLiveCanReportThese(ErrorKind kind)
     {
         Assert.True(EngineFailures.IsLiveOnly(kind), $"{kind} should be Live-only");

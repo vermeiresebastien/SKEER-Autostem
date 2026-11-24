@@ -150,11 +150,12 @@ internal sealed class FakeSaveDialog : Form
 /// A message box shaped like Live's save question: labelled buttons and no edit field - the
 /// absence of an edit is exactly the signal
 /// <see cref="LiveSessionTakeover.IsFileSaveDialog"/> uses to tell a save dialog from a prompt.
-/// It records which key actually reached it, so a test can tell "the discard answer was posted"
-/// from "the prompt was never answered", and <paramref name="actsOnDiscardKey"/> decides whether
-/// the posted accelerator is honoured: a prompt that acts on it models a question the run
-/// answered; one that does not models a question nothing could answer, which is what a budget
-/// exhaustion looks like from the dialog's side.
+/// <paramref name="actsOnDiscardKey"/> decides whether the posted accelerator is honoured, and
+/// <see cref="DiscardKeyReceived"/> says whether it was: a prompt that acts on the key models a
+/// question the run answered, one that does not models a question nothing could answer, which is
+/// what a budget exhaustion looks like from the dialog's side. <paramref name="labels"/> are the
+/// buttons offered; a prompt that offers none of the discard labels is one the run cannot answer
+/// at all, and nothing is posted, clicked or activated for it.
 /// </summary>
 internal sealed class FakeMessageBox : Form
 {
@@ -162,21 +163,26 @@ internal sealed class FakeMessageBox : Form
 
     private readonly bool _actsOnDiscardKey;
 
-    internal FakeMessageBox(bool actsOnDiscardKey)
+    internal FakeMessageBox(
+        bool actsOnDiscardKey, string title = "Save set?", string[]? labels = null)
     {
         _actsOnDiscardKey = actsOnDiscardKey;
 
-        Text = "Save set?";
+        Text = title;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         StartPosition = FormStartPosition.Manual;
         Location = new System.Drawing.Point(-32000, -32000);
         ClientSize = new System.Drawing.Size(300, 110);
         ShowInTaskbar = false;
 
-        var discard = new Button { Text = "Don't Save", Location = new System.Drawing.Point(30, 62), Width = 110 };
-        var cancel = new Button { Text = "Cancel", Location = new System.Drawing.Point(160, 62), Width = 110 };
-        Controls.Add(discard);
-        Controls.Add(cancel);
+        var offered = labels ?? new[] { "Don't Save", "Cancel" };
+        for (var i = 0; i < offered.Length; i++)
+            Controls.Add(new Button
+            {
+                Text = offered[i],
+                Location = new System.Drawing.Point(20 + i * 140, 62),
+                Width = 120
+            });
     }
 
     internal bool DiscardKeyReceived { get; private set; }
@@ -290,6 +296,7 @@ internal sealed class FakeLiveSession : IDisposable
 {
     private readonly FakeFormHost _host;
     private readonly List<Form> _dialogs = new();
+    private bool _closeRequested;
 
     internal FakeLiveSession(string title)
     {
@@ -315,7 +322,7 @@ internal sealed class FakeLiveSession : IDisposable
             if (blockOwner) FakeWindows.EnableWindow(main.Handle, false);
             dialog = create();
             _dialogs.Add(dialog);
-            dialog.Show();
+            dialog.Show(main);
         });
 
         return dialog ?? throw new InvalidOperationException("the dialog was never created");
@@ -325,16 +332,18 @@ internal sealed class FakeLiveSession : IDisposable
     /// The message-box twin of <see cref="RaiseDialog"/>: same modal behaviour, but the dialog
     /// has no edit field, so the takeover reads it as a prompt and not as a save dialog.
     /// </summary>
-    internal FakeMessageBox RaiseMessageBox(bool actsOnDiscardKey, bool blockOwner = true)
+    internal FakeMessageBox RaiseMessageBox(
+        bool actsOnDiscardKey, bool blockOwner = true, string title = "Save set?",
+        string[]? labels = null)
     {
         FakeMessageBox? dialog = null;
 
         _host.OnUi(main =>
         {
             if (blockOwner) FakeWindows.EnableWindow(main.Handle, false);
-            dialog = new FakeMessageBox(actsOnDiscardKey);
+            dialog = new FakeMessageBox(actsOnDiscardKey, title, labels);
             _dialogs.Add(dialog);
-            dialog.Show();
+            dialog.Show(main);
         });
 
         return dialog ?? throw new InvalidOperationException("the dialog was never created");
@@ -344,6 +353,8 @@ internal sealed class FakeLiveSession : IDisposable
 
     internal void CloseMain() => _host.OnUi(main =>
     {
+        if (_closeRequested) return;
+        _closeRequested = true;
         FakeWindows.EnableWindow(main.Handle, true);
         main.Close();
     });
@@ -424,6 +435,14 @@ internal sealed class FakeTakeoverActions : ITakeoverActions
 
     internal int Terminations { get; private set; }
 
+    internal int TerminationAttempts { get; private set; }
+
+    internal LiveOwnership Ownership { get; set; } = LiveOwnership.ThisRun;
+
+    internal TakeoverProcessStatus Status { get; set; } = TakeoverProcessStatus.AliveAndExpected;
+
+    internal bool IdentityValid { get; set; } = true;
+
     public bool TryActivateMain(IntPtr main) => Activate(main);
 
     public InjectionResult RequestSave(IntPtr main)
@@ -440,11 +459,195 @@ internal sealed class FakeTakeoverActions : ITakeoverActions
         OnClose?.Invoke();
     }
 
-    public bool IsSessionAlive(int processId) => Alive;
+    public TakeoverProcessStatus GetStatus(TakeoverProcessIdentity identity) =>
+        !Alive ? TakeoverProcessStatus.Exited
+        : IdentityValid ? Status
+        : TakeoverProcessStatus.IdentityMismatch;
 
-    public void Terminate(int processId)
+    public LiveOwnership OwnershipOf(int processId) => Ownership;
+
+    public bool TryTerminate(TakeoverProcessIdentity identity)
     {
+        TerminationAttempts++;
+        if (GetStatus(identity) != TakeoverProcessStatus.AliveAndExpected ||
+            OwnershipOf(identity.ProcessId) != LiveOwnership.ThisRun)
+            return false;
+
         Terminations++;
         Alive = false;
+        Status = TakeoverProcessStatus.Exited;
+        return true;
+    }
+}
+
+internal sealed class RecordingTakeoverWindowObserver : ITakeoverWindowObserver
+{
+    private readonly ITakeoverWindowObserver _inner;
+
+    internal RecordingTakeoverWindowObserver(ITakeoverWindowObserver? inner = null) =>
+        _inner = inner ?? new LiveTakeoverWindowObserver();
+
+    internal List<WindowCensus> Censuses { get; } = new();
+
+    public WindowCensus Observe(TakeoverProcessIdentity expected)
+    {
+        var census = _inner.Observe(expected);
+        Censuses.Add(census);
+        return census;
+    }
+
+    internal string Describe() => string.Join("\n\n", Censuses.Select((census, index) =>
+        $"census {index + 1}: complete={census.Complete} error={census.Error ?? "<none>"}\n" +
+        string.Join("\n", census.Windows.Select(w =>
+            $"handle={w.Instance.Handle:X} pid={w.Instance.ProcessId} class={w.Instance.ClassName} " +
+            $"generation={w.Instance.Generation} title=\"{w.Title}\" visible={w.Visible} enabled={w.Enabled} " +
+            $"owner={w.Owner:X} topLevel={w.IsTopLevel} readError={w.ReadError ?? "<none>"} " +
+            $"uiaRoot={w.Uia.RootAvailable} readable={w.Uia.TreeReadable} truncated={w.Uia.Truncated} " +
+            $"modal={w.Uia.IsModal}"))));
+}
+
+/// <summary>
+/// A real, running process whose executable name is what the ownership code makes of it - a Live
+/// this machine can legitimately say it launched, with a pid, a start time and an executable path
+/// that all exist at once. That is the only way a provenance record can be tested against a process
+/// rather than against a number someone made up.
+///
+/// Long enough to outlive the assertions, killed on dispose.
+/// </summary>
+internal sealed class FakeLiveProcess : IDisposable
+{
+    private readonly string _folder;
+
+    internal FakeLiveProcess(string name = "Ableton Live 12 Suite")
+    {
+        _folder = Path.Combine(Path.GetTempPath(), $"StemForge.Tests-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(_folder);
+        var exe = Path.Combine(_folder, $"{name}.exe");
+        File.Copy(Path.Combine(Environment.SystemDirectory, "ping.exe"), exe);
+
+        Process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe, "-n 60 127.0.0.1")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        })!;
+
+        // Provenance is checked against the module path and the start time, so the fixture has to
+        // have read both before a case can claim anything about them. Immediately after a start the
+        // image is not always mapped yet and the read comes back empty - or, measured on this machine
+        // under suite load, comes back as "C:\WINDOWS\SYSTEM32\ntdll.dll", because the module snapshot
+        // is incomplete and .NET caches whatever it got first on this Process object. So the wait is
+        // for the executable that was actually launched, not for any path, and every retry refreshes
+        // the cache: otherwise the fixture hands the wrong path to the journal and the ownership
+        // verdict becomes a statement about the machine rather than about the rule under test.
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+        while (true)
+        {
+            string? path;
+            try
+            {
+                Process.Refresh();
+                path = Process.MainModule?.FileName;
+                StartedUtcTicks = Process.StartTime.ToUniversalTime().Ticks;
+            }
+            catch (Exception ex)
+            {
+                path = null;
+                Failure = ex;
+            }
+
+            if (!string.IsNullOrEmpty(path) &&
+                string.Equals(Path.GetFullPath(path), Path.GetFullPath(exe), StringComparison.OrdinalIgnoreCase))
+            {
+                ExePath = path;
+                break;
+            }
+
+            if (DateTime.UtcNow >= deadline)
+                throw new InvalidOperationException(
+                    $"the fake Live (pid {Process.Id}) never described itself as the launched " +
+                    $"\"{exe}\" (last read \"{path ?? "nothing"}\", " +
+                    $"{Failure?.GetType().Name ?? "it reported nothing"})", Failure);
+
+            Thread.Sleep(20);
+        }
+
+        // The journal does not reuse this Process object: it looks the pid up again and compares what
+        // that fresh read says against the record. So the precondition every case rests on is that a
+        // by-pid read agrees with the launch - proved here, so a machine that cannot describe its own
+        // child fails as a fixture problem rather than being reported as an ownership verdict.
+        while (true)
+        {
+            string freshPath;
+            long freshTicks;
+            try
+            {
+                using var byPid = System.Diagnostics.Process.GetProcessById(Process.Id);
+                freshPath = byPid.MainModule?.FileName ?? string.Empty;
+                freshTicks = byPid.StartTime.ToUniversalTime().Ticks;
+            }
+            catch (Exception ex)
+            {
+                freshPath = string.Empty;
+                freshTicks = 0;
+                Failure = ex;
+            }
+
+            var agrees =
+                !string.IsNullOrEmpty(freshPath) &&
+                string.Equals(Path.GetFullPath(freshPath), Path.GetFullPath(ExePath),
+                    StringComparison.OrdinalIgnoreCase) &&
+                freshTicks == StartedUtcTicks;
+
+            if (agrees) break;
+
+            if (DateTime.UtcNow >= deadline)
+                throw new InvalidOperationException(
+                    $"pid {Process.Id} re-read as \"{freshPath}\" at {freshTicks}, but the launch said " +
+                    $"\"{ExePath}\" at {StartedUtcTicks} ({Failure?.GetType().Name ?? "it reported nothing"}) - " +
+                    "the journal would answer \"identity I cannot read\" for this fixture, not for the rule",
+                    Failure);
+
+            Thread.Sleep(20);
+        }
+    }
+
+    internal System.Diagnostics.Process Process { get; }
+
+    /// <summary>The path a record has to name for this process to be provably the one launched.</summary>
+    internal string ExePath { get; private set; }
+
+    /// <summary>The last read that failed while waiting for the process to become describable.</summary>
+    internal Exception? Failure { get; private set; }
+
+    internal int Pid => Process.Id;
+
+    internal long StartedUtcTicks { get; private set; }
+
+    internal void Kill()
+    {
+        Process.Kill(entireProcessTree: true);
+        Process.WaitForExit(5000);
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            if (!Process.HasExited) Process.Kill(entireProcessTree: true);
+            Process.Dispose();
+        }
+        catch
+        {
+            // The test already made its point; cleanup is best effort.
+        }
+
+        try
+        {
+            Directory.Delete(_folder, recursive: true);
+        }
+        catch
+        {
+            // ditto
+        }
     }
 }

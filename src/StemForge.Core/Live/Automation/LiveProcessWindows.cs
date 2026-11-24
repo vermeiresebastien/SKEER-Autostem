@@ -32,6 +32,83 @@ public static class LiveProcessWindows
         return result;
     }
 
+    public static bool TryForProcess(
+        int processId,
+        out IReadOnlyList<TopLevelWindow> windows,
+        out string? error)
+    {
+        var result = new List<TopLevelWindow>();
+        string? failure = null;
+
+        var completed = EnumWindows((hWnd, _) =>
+        {
+            if (!TryReadForProcess(hWnd, processId, out var window, out var readError))
+            {
+                failure = readError;
+                return false;
+            }
+
+            if (window is not null) result.Add(window);
+            return true;
+        }, IntPtr.Zero);
+
+        if (!completed)
+        {
+            windows = Array.Empty<TopLevelWindow>();
+            error = failure ?? "EnumWindows did not complete";
+            return false;
+        }
+
+        windows = result;
+        error = null;
+        return true;
+    }
+
+    private static bool TryReadForProcess(
+        IntPtr handle,
+        int processId,
+        out TopLevelWindow? window,
+        out string? error)
+    {
+        window = null;
+        error = null;
+
+        if (!IsWindow(handle))
+        {
+            error = $"window {handle:X} vanished before it could be read";
+            return false;
+        }
+
+        GetWindowThreadProcessId(handle, out var pidBefore);
+        if (pidBefore != (uint)processId) return true;
+
+        var title = GetTitle(handle);
+        var className = GetClassName(handle);
+        var visible = IsWindowVisible(handle);
+
+        if (!IsWindow(handle))
+        {
+            error = $"window {handle:X} vanished during the read";
+            return false;
+        }
+
+        GetWindowThreadProcessId(handle, out var pidAfter);
+        if (pidAfter != pidBefore)
+        {
+            error = $"window {handle:X} changed process during the read";
+            return false;
+        }
+
+        if (string.IsNullOrEmpty(className))
+        {
+            error = $"window {handle:X} did not expose a class name";
+            return false;
+        }
+
+        window = new TopLevelWindow(handle, title, className, visible);
+        return true;
+    }
+
     public static TopLevelWindow? MainWindow(int processId)
     {
         var windows = ForProcess(processId);

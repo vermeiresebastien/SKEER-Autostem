@@ -26,6 +26,13 @@ public sealed class SimulatedLiveRunner : ISeparator
         SeparationCancelled,
         SeparationTimeout,
         LiveStartupFailed,
+
+        /// <summary>
+        /// The expected safety refusal: Live holds sessions whose unsaved work could not be put
+        /// away, so the takeover stopped. Stands in for the real engine throwing
+        /// <see cref="LiveTakeoverRefusedException"/>, which only a machine with Live can do.
+        /// </summary>
+        TakeoverRefused,
     }
 
     public sealed class Options
@@ -37,6 +44,13 @@ public sealed class SimulatedLiveRunner : ISeparator
 
         /// <summary>Write AIFF instead of WAV, to exercise the conversion path.</summary>
         public bool EmitAiff { get; init; }
+
+        /// <summary>
+        /// Which "no" the simulated takeover gave for <see cref="FaultMode.TakeoverRefused"/>. Real
+        /// Live picks this from ownership and the unsaved-work policy; the double is handed the answer
+        /// so the carriers that must preserve it - queue, log, row - can be shown all five codes.
+        /// </summary>
+        public TakeoverRefusalReason Refusal { get; init; } = TakeoverRefusalReason.UnsavedWork;
     }
 
     private readonly RunLog _log;
@@ -85,6 +99,10 @@ public sealed class SimulatedLiveRunner : ISeparator
             case FaultMode.SeparationTimeout:
                 await Task.Delay(TimeSpan.FromMilliseconds(200 * options.SpeedFactor), cancellationToken).ConfigureAwait(false);
                 return SeparationOutcome.Failure(ErrorKind.SeparationTimeout, "Simulated: separation timed out.");
+            case FaultMode.TakeoverRefused:
+                return SeparationOutcome.Refusal(ErrorKind.LiveTakeoverRefused,
+                    $"Simulated: the takeover refused ({options.Refusal.Code()}) and nothing was closed.",
+                    options.Refusal);
         }
 
         request.Progress?.Report(new SeparationProgress(JobStage.Separating, "simulated"));

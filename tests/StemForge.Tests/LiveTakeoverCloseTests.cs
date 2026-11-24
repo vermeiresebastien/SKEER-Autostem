@@ -13,6 +13,11 @@ namespace StemForge.Tests;
 /// asks for actions, so the rules that decide whether somebody's set survives can be exercised
 /// without an Ableton, a click, a keystroke or a kill.
 ///
+/// Every case here runs as <see cref="LiveOwnership.ThisRun"/>: what is under test is what a run
+/// does to a Live it is entitled to drive. What it must not do to one it is not entitled to drive is
+/// <see cref="LiveOwnershipGateTests"/>, and this class would not catch it if the gate went missing -
+/// which is the point of the mutation control that reddens them together.
+///
 /// Each case also asserts that no input was injected: the point of the fix is that a close is a
 /// save first, and a save must not need the user's screen.
 /// </summary>
@@ -69,8 +74,9 @@ public sealed class LiveTakeoverCloseTests
             }
         }
 
-        internal Task<SessionCloseResult> CloseAsync(TakeoverTiming timing, bool launchedByUs = false) =>
-            LiveSessionTakeover.CloseSessionAsync(Proc, launchedByUs, Log, null, CancellationToken.None, Actions, timing);
+        internal Task<SessionCloseResult> CloseAsync(
+            TakeoverTiming timing, LiveOwnership ownership = LiveOwnership.ThisRun) =>
+            LiveSessionTakeover.CloseSessionAsync(Proc, ownership, Log, null, CancellationToken.None, Actions, timing);
 
         public void Dispose()
         {

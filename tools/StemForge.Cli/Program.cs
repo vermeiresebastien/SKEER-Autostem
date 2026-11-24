@@ -157,7 +157,14 @@ internal static class Program
 
         var queue = new QueueService(new QueueStore());
         queue.Load();
-        queue.AddPaths(sources, recursive: false, profile, Path.GetFullPath(destination));
+        var addition = queue.AddPaths(sources, recursive: false, profile, Path.GetFullPath(destination));
+
+        foreach (var rejection in addition.Rejected)
+            Console.Error.WriteLine($"rejected: {rejection.Path} - {rejection.Reason}");
+
+        // Nothing was taken and something was refused: there is no batch to run, and Live must
+        // not be opened on the strength of a file name that does not exist.
+        if (addition.NothingToDo) return 6;
 
         string template = string.Empty;
         LiveInstall install;
@@ -206,9 +213,20 @@ internal static class Program
         if (summary.Stopped) Console.WriteLine($"stopped   {summary.StopReason}: {summary.StopMessage}");
 
         foreach (var job in queue.Jobs.Where(j => j.Status == JobStatus.Failed))
-            Console.WriteLine($"  failed: {job.DisplayName}: {job.Error}");
+            Console.WriteLine(job.ErrorKind == ErrorKind.LiveTakeoverRefused
+                // The reason code travels on its own line prefix as well as inside the message: a
+                // leg that has to tell an ownership-preflight refusal from the unsaved-work
+                // safeguard greps this, not a sentence.
+                ? $"  refused [{job.RefusalReason ?? "unspecified"}]: {job.DisplayName}: {job.Error}"
+                : $"  failed: {job.DisplayName}: {job.Error}");
 
-        return summary.Failed > 0 ? 4 : 0;
+        // 7 is a safety refusal the product chose, on purpose, with the sessions left intact;
+        // 4 is something going wrong. They are never reported as one another.
+        if (summary.StopReason == ErrorKind.LiveTakeoverRefused) return 7;
+        if (summary.Failed > 0) return 4;
+        // A refused input is never reported as a clean run, even when everything it did take
+        // finished: 6 says "at least one path you named was not used".
+        return addition.Rejected.Count > 0 ? 6 : 0;
     }
 
     /// <summary>
@@ -234,21 +252,29 @@ internal static class Program
                 : ProcessingMode.HighSpeed);
 
         var full = Path.GetFullPath(destination);
-        Directory.CreateDirectory(full);
 
         var queue = new QueueService(new QueueStore());
         queue.Load();
-        var added = queue.AddPaths(inputs, recursive: true, profile, full);
+        var addition = queue.AddPaths(inputs, recursive: true, profile, full);
 
-        // Remember the folder the same way the app would, so the batch is ready to run.
-        var settings = new SettingsStore().Load();
-        settings.OutputFolder = full;
-        new SettingsStore().Save(settings);
+        foreach (var rejection in addition.Rejected)
+            Console.Error.WriteLine($"rejected: {rejection.Path} - {rejection.Reason}");
 
-        Console.WriteLine($"queued {added} file(s) as {profile.Descriptor}");
+        // The folder is only made once there is something to put in it.
+        if (addition.NothingToDo) return 6;
+
+        Directory.CreateDirectory(full);
+
+        Console.WriteLine($"queued {addition.Added} file(s) as {profile.Descriptor}");
+        if (addition.AlreadyQueued > 0)
+            Console.WriteLine($"already  {addition.AlreadyQueued} file(s) were in the queue");
+        if (addition.Rejected.Count > 0)
+            Console.WriteLine($"rejected {addition.Rejected.Count} input(s) - see above");
         Console.WriteLine($"queue  : {queue.Jobs.Count} job(s)");
         Console.WriteLine($"output : {full}");
-        return 0;
+        Console.WriteLine("         stored on each queued job. The output folder the desktop app " +
+                          "would use is left as it is - this command does not change it.");
+        return addition.Rejected.Count > 0 ? 6 : 0;
     }
 
     private static int Verify(string[] args)
@@ -340,7 +366,14 @@ internal static class Program
                 var workDestination = Path.Combine(destination, $"{Path.GetFileNameWithoutExtension(file)}-{profile.Stems}-{profile.Mode}");
 
                 var queue = new QueueService(new QueueStore(Path.Combine(destination, "bench-queue.json")));
-                queue.AddPaths(new[] { file }, recursive: false, profile, workDestination);
+                var addition = queue.AddPaths(new[] { file }, recursive: false, profile, workDestination);
+                if (addition.NothingToDo)
+                {
+                    // A row from an empty queue would be a measured zero that never ran.
+                    foreach (var rejection in addition.Rejected)
+                        Console.Error.WriteLine($"rejected: {rejection.Path} - {rejection.Reason}");
+                    return 6;
+                }
 
                 var engine = Engine(settings, log, args);
                 var context = new BatchContext

@@ -13,6 +13,17 @@
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
   </PropertyGroup>
 
+  <!--
+    The same switch StemForge.Core.csproj reads, for the same reason: OcclusionStagingTests asserts the
+    staging hook's order against a fake desktop, and that code is not in a build the product ships. A
+    normal test run therefore reports the suite as it will run for a customer, and a leg's build gets
+    the eleven cases that prove the hook cannot arm itself, is asked at the right moment, and aims the
+    fallback click at the slot it already resolved rather than at a tree its own window has just covered.
+  -->
+  <PropertyGroup Condition="'$(SkeerTestHooks)' == 'true'">
+    <DefineConstants>$(DefineConstants);STEMFORGE_TEST_HOOKS</DefineConstants>
+  </PropertyGroup>
+
   <ItemGroup>
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.11.1" />
     <PackageReference Include="xunit" Version="2.9.2" />

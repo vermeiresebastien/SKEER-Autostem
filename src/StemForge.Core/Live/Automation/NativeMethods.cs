@@ -154,6 +154,9 @@ internal static class NativeMethods
 
     public const uint GaRoot = 2;
     public const uint GaParent = 1;
+    public const uint GwOwner = 4;
+    public const int GwlStyle = -16;
+    public const int GwlExStyle = -20;
 
     public const uint WmClose = 0x0010;
     public const uint WmKeyDown = 0x0100;
@@ -271,5 +274,13 @@ internal static class NativeMethods
         var sb = new StringBuilder(256);
         GetClassNameW(hWnd, sb, sb.Capacity);
         return sb.ToString();
+    }
+
+    public static bool TryGetClassName(IntPtr hWnd, out string className)
+    {
+        var sb = new StringBuilder(256);
+        var copied = GetClassNameW(hWnd, sb, sb.Capacity);
+        className = sb.ToString();
+        return copied > 0 && copied < sb.Capacity;
     }
 }

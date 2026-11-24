@@ -58,6 +58,14 @@ public sealed class BatchRunner
 {
     private readonly ISeparator _runner;
 
+    /// <summary>
+    /// The job list this run was handed. Every count the UI and the summary show is read from
+    /// these objects as they stand, never accumulated: a resumed queue already holds jobs that
+    /// are Completed or Failed, and adding them again to a tally that also counts what this run
+    /// just did is how one track got reported twice.
+    /// </summary>
+    private IReadOnlyList<Job> _batch = Array.Empty<Job>();
+
     public BatchRunner(ISeparator runner) => _runner = runner;
 
     /// <summary>
@@ -71,9 +79,7 @@ public sealed class BatchRunner
         var log = context.Log;
         var stopwatch = System.Diagnostics.Stopwatch.StartNew();
 
-        var completed = jobs.Count(j => j.Status == JobStatus.Completed);
-        var skipped = jobs.Count(j => j.Status == JobStatus.Skipped);
-        var failed = jobs.Count(j => j.Status == JobStatus.Failed);
+        _batch = jobs;
 
         var stopReason = ErrorKind.None;
         string? stopMessage = null;
@@ -115,15 +121,8 @@ public sealed class BatchRunner
 
                 var outcome = await ProcessJobAsync(job, context, cancellationToken).ConfigureAwait(false);
 
-                switch (job.Status)
-                {
-                    case JobStatus.Completed: completed++; break;
-                    case JobStatus.Skipped: skipped++; break;
-                    case JobStatus.Failed: failed++; break;
-                }
-
                 context.PersistQueue?.Invoke();
-                Report(context, job, job.Stage, job.Error, null, completed, skipped, failed, jobs);
+                Report(context, job, job.Stage, job.Error, null);
 
                 if (outcome is { Continue: false })
                 {
@@ -138,15 +137,27 @@ public sealed class BatchRunner
         finally
         {
             stopwatch.Stop();
+            var tally = CurrentTally();
             log.Info($"--- run finished in {stopwatch.Elapsed:hh\\:mm\\:ss} " +
-                     $"(completed {completed}, skipped {skipped}, failed {failed}) ---");
+                     $"(completed {tally.Completed}, skipped {tally.Skipped}, failed {tally.Failed}) ---");
         }
 
-        var remaining = jobs.Count(j => j.Status is JobStatus.Pending or JobStatus.Running);
+        var final = CurrentTally();
 
-        return new BatchSummary(completed, skipped, failed, remaining, stopwatch.Elapsed, stopped,
-            stopReason, stopMessage, log.FilePath);
+        return new BatchSummary(final.Completed, final.Skipped, final.Failed, final.Remaining, stopwatch.Elapsed,
+            stopped, stopReason, stopMessage, log.FilePath);
     }
+
+    private readonly record struct Tally(int Completed, int Skipped, int Failed, int Remaining);
+
+    /// <summary>
+    /// The one snapshot every count is read from: the statuses the jobs of this run hold right now.
+    /// </summary>
+    private Tally CurrentTally() =>
+        new(_batch.Count(j => j.Status == JobStatus.Completed),
+            _batch.Count(j => j.Status == JobStatus.Skipped),
+            _batch.Count(j => j.Status == JobStatus.Failed),
+            _batch.Count(j => j.Status is JobStatus.Pending or JobStatus.Running));
 
     private sealed record JobStep(bool Continue, ErrorKind Kind, string? Message);
 
@@ -161,7 +172,7 @@ public sealed class BatchRunner
         job.Stage = JobStage.CheckingSource;
         job.Touch();
         context.PersistQueue?.Invoke();
-        Report(context, job, JobStage.CheckingSource, null, null, 0, 0, 0, null);
+        Report(context, job, JobStage.CheckingSource, null, null);
 
         log.Info($"job {job.Id}: {job.DisplayName} ({job.Profile.Descriptor})", job);
 
@@ -225,7 +236,7 @@ public sealed class BatchRunner
             BaseTemplatePath = context.BaseTemplatePath,
             Timeout = TimeSpan.FromMinutes(options.MaxSeparationMinutes),
             Progress = new Progress<SeparationProgress>(p =>
-                Report(context, job, p.Stage, p.Detail, p.Percent, 0, 0, 0, null)),
+                Report(context, job, p.Stage, p.Detail, p.Percent)),
         };
 
         SeparationOutcome outcome;
@@ -264,7 +275,8 @@ public sealed class BatchRunner
                          $"recorded as {kind}", job);
 
             var pause = ShouldPauseBatch(kind);
-            return Fail(job, context, kind, outcome.Error ?? "Separation failed.", continueBatch: !pause);
+            return Fail(job, context, kind, outcome.Error ?? "Separation failed.", continueBatch: !pause,
+                refusalReason: outcome.RefusalCode);
         }
 
         // --- verify the source was left alone ---------------------------------
@@ -317,10 +329,11 @@ public sealed class BatchRunner
         return new JobStep(true, ErrorKind.None, null);
     }
 
-    private JobStep Fail(Job job, BatchContext context, ErrorKind kind, string message, bool continueBatch)
+    private JobStep Fail(Job job, BatchContext context, ErrorKind kind, string message, bool continueBatch,
+        string? refusalReason = null)
     {
-        job.Fail(kind, message);
-        context.Log.Error($"{kind}: {message}", job);
+        job.Fail(kind, message, refusalReason);
+        context.Log.Error(refusalReason is null ? $"{kind}: {message}" : $"{kind} [{refusalReason}]: {message}", job);
         context.PersistQueue?.Invoke();
         return new JobStep(continueBatch, kind, message);
     }
@@ -373,28 +386,21 @@ public sealed class BatchRunner
         }
     }
 
-    private static void Report(
-        BatchContext context,
-        Job? job,
-        JobStage stage,
-        string? detail,
-        double? percent,
-        int completed,
-        int skipped,
-        int failed,
-        IReadOnlyList<Job>? jobs)
+    private void Report(BatchContext context, Job? job, JobStage stage, string? detail, double? percent)
     {
+        var tally = CurrentTally();
+
         context.Progress?.Report(new BatchProgress(
             job?.Id,
             job?.DisplayName,
             stage,
             detail,
             percent,
-            completed,
-            skipped,
-            failed,
-            jobs?.Count(j => j.Status is JobStatus.Pending or JobStatus.Running) ?? 0,
-            jobs?.Count ?? 0,
+            tally.Completed,
+            tally.Skipped,
+            tally.Failed,
+            tally.Remaining,
+            _batch.Count,
             TimeSpan.Zero));
     }
 }
