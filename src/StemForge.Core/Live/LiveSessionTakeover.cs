@@ -34,6 +34,29 @@ public sealed record RunningLiveSession(
 }
 
 /// <summary>
+/// The Live sessions that are open, plus the part of the process table that could not be ruled out.
+///
+/// The app used to get a list here and read an empty one as consent to launch. Complete is what
+/// separates "this desk has no Live on it" from "this desk could not be read", and only the first
+/// of those means anything to a caller about to start a second instance.
+/// </summary>
+public sealed record LiveSessionCensus(
+    IReadOnlyList<RunningLiveSession> Sessions,
+    IReadOnlyList<int> UnreadablePids,
+    string? Error)
+{
+    public bool Complete => Error is null && UnreadablePids.Count == 0;
+
+    /// <summary>
+    /// What the census could not rule out, phrased for the refusal that has to name it. Null when
+    /// there is no gap, which is the same condition Complete reports.
+    /// </summary>
+    public string? Gap => Error ?? (UnreadablePids.Count == 0
+        ? null
+        : string.Join(", ", UnreadablePids.Select(pid => "pid " + pid)) + " would not give up a name");
+}
+
+/// <summary>
 /// Thrown when a Live session must not be taken over - either because its unsaved work could not be
 /// saved, or because the session is not this run's to touch. The message is written for the user: it
 /// names the session and says nothing was closed.
@@ -392,11 +415,17 @@ public static class LiveSessionTakeover
 
     private static readonly TimeSpan ConfirmGrace = TimeSpan.FromSeconds(3);
 
-    public static IReadOnlyList<RunningLiveSession> Detect()
+    /// <summary>
+    /// Who is running right now, and whether that question was answerable. The census is a parameter
+    /// for the same reason the close path takes its actions: a run that could not read the process
+    /// table has to be testable without waiting for the machine to fail.
+    /// </summary>
+    public static LiveSessionCensus DetectCensus(LiveProcessCensus? census = null)
     {
+        var seen = census ?? LiveProcessWindows.Census();
         var sessions = new List<RunningLiveSession>();
 
-        foreach (var proc in LiveProcessWindows.FindLiveProcesses())
+        foreach (var proc in seen.Sessions)
         {
             using (proc)
             {
@@ -408,7 +437,7 @@ public static class LiveSessionTakeover
             }
         }
 
-        return sessions;
+        return new LiveSessionCensus(sessions, seen.UnreadablePids, seen.Error);
     }
 
     /// <summary>
@@ -423,15 +452,29 @@ public static class LiveSessionTakeover
     /// ends with <see cref="LiveTakeoverRefusedException"/> and the run stops with an actionable
     /// message naming the reason.
     /// </summary>
-    public static async Task<int> CloseAllAsync(RunLog log, Job? job = null, CancellationToken ct = default)
+    public static async Task<int> CloseAllAsync(RunLog log, Job? job = null,
+        CancellationToken ct = default, LiveProcessCensus? census = null)
     {
-        var running = LiveProcessWindows.FindLiveProcesses();
-        if (running.Count == 0) return 0;
+        var running = census ?? LiveProcessWindows.Census();
+
+        // The census is what makes a sweep safe, and a sweep that never looked is not a clean one.
+        // Returning 0 here would tell the caller that nothing is open - which is the answer it acts
+        // on by launching its own Live - so the run stops here instead, before any window, keystroke
+        // or handle on this desk is touched.
+        if (!running.Complete)
+        {
+            throw new LiveTakeoverRefusedException(
+                "(no session read)",
+                LiveRunCopy.CensusRefusal(running.Gap),
+                TakeoverRefusalReason.InaccessibleIdentity);
+        }
+
+        if (running.Sessions.Count == 0) return 0;
 
         var closed = 0;
         var refused = new List<SessionCloseResult>();
 
-        foreach (var proc in running)
+        foreach (var proc in running.Sessions)
         {
             using (proc)
             {
@@ -463,7 +506,7 @@ public static class LiveSessionTakeover
         }
 
         LiveOwnershipJournal.Prune();
-        log.Info($"took over {closed} of {running.Count} Ableton Live session(s)", job);
+        log.Info($"took over {closed} of {running.Sessions.Count} Ableton Live session(s)", job);
         return closed;
     }
 

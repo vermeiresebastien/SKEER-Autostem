@@ -75,6 +75,20 @@ public static class LiveRunCopy
         "run not started: the open Live sessions were left alone";
 
     /// <summary>
+    /// What the run says when it could not read the process table at all - the one case in which
+    /// "no Ableton Live is open" is a conclusion it is not allowed to draw. It names which look
+    /// failed, because the operator's fix is the machine, not the batch.
+    /// </summary>
+    public static string CensusRefusal(string? detail) =>
+        "autoSTEM could not read the machine's process table, so it cannot tell whether Ableton " +
+        "Live is already open.\n\n" +
+        (string.IsNullOrWhiteSpace(detail) ? "" : "The check failed with:\n\n  " + detail + "\n\n") +
+        "Nothing was saved, closed, raised or typed into, and the run did not start Live: launching " +
+        "a second instance over a set this program never saw is exactly what this refusal exists to " +
+        "prevent.\n\nClose Live yourself, or run autoSTEM where the machine lets it list " +
+        "processes, then start the batch again.";
+
+    /// <summary>
     /// The conditions a run needs left in place, asked once. The takeover bullet is the same
     /// promise as <see cref="TakeoverConfirmation"/>, in the form the user reads before anything
     /// is open.

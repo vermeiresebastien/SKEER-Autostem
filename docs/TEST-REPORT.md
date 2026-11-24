@@ -236,6 +236,19 @@ press Run, and accept the run-conditions prompt.
 
 ## 5. Automated test coverage
 
+`dotnet test tests/StemForge.Tests -c Release` -> **582 tests, 582 passed, 0 failed** (2026-11-24, 1 m 7 s),
+and **593, 593 passed** with `-p:SkeerTestHooks=true` (2026-11-24, 1 m 4 s). Seven of the 582 are the new
+`LiveProcessCensusTests`, counted from a focused run: a census that could not name a running process is
+incomplete, a census whose snapshot failed is incomplete, a census that saw an empty table *is* complete -
+without that case the first two are satisfied by a census that is never complete - an incomplete census
+makes `CloseAllAsync` refuse with `inaccessible-identity` instead of returning a clean sweep of zero, a
+complete empty census still returns 0, the blindness survives `DetectCensus`, and the refusal sentence
+names the process table, says nothing was saved or closed, says Live was not started, and quotes the
+failure that stopped the look. The run before the decision is red on behaviour, not on a missing symbol:
+`Assert.Throws() Failure: No exception was thrown` (`D:\out\autostem-41-evidence\process-census-20261124-a\red-focused.log`). What no case here runs
+is `Process.GetProcesses()` actually failing - the decision on an incomplete census is tested, the
+primitive that reports one is not injectable.
+
 `dotnet test tests/StemForge.Tests -c Release` -> **575 tests, 575 passed, 0 failed** (2026-11-24, 52 s),
 and **586, 586 passed** with `-p:SkeerTestHooks=true` (2026-11-24, 1 m 11 s). Eleven is the hook-only set,
 the same eleven the 567/578 pair on this date carried. Eight of the 575 are the new `CliOptionParsingTests`,

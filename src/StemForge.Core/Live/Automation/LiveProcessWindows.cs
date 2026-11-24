@@ -139,27 +139,70 @@ public static class LiveProcessWindows
         }
     }
 
-    public static IReadOnlyList<Process> FindLiveProcesses()
+    /// <summary>
+    /// Names every Ableton Live process the machine is running, and says whether the process table
+    /// could be read at all.
+    ///
+    /// This used to return a list and swallow both ways it could fail, so a failed look came back
+    /// exactly like a desk with no Live on it - and "no Live on it" is the answer that authorises
+    /// launching a second instance over somebody's unsaved set. The failure is returned as data now,
+    /// because a count of zero cannot carry it.
+    /// </summary>
+    public static LiveProcessCensus Census()
+    {
+        Process[] snapshot;
+
+        try
+        {
+            snapshot = Process.GetProcesses();
+        }
+        catch (Exception ex)
+        {
+            return LiveProcessCensus.Failed(ex.GetType().Name + ": " + ex.Message);
+        }
+
+        var sessions = new List<Process>();
+        var unreadable = new List<int>();
+
+        foreach (var process in snapshot)
+        {
+            string name;
+
+            try
+            {
+                name = process.ProcessName;
+            }
+            catch (Exception)
+            {
+                // A process that has already gone is not a Live that was missed. One that is still
+                // running and will not give up its name is, and it is kept as a gap: refusing to
+                // name a window is a way for an instance to hide, and the census cannot tell that
+                // apart from a handle that went stale a microsecond earlier.
+                if (HasExited(process)) process.Dispose();
+                else unreadable.Add(process.Id);
+                continue;
+            }
+
+            if (name.StartsWith("Ableton Live", StringComparison.OrdinalIgnoreCase)) sessions.Add(process);
+            else process.Dispose();
+        }
+
+        return new LiveProcessCensus(sessions, unreadable, null);
+    }
+
+    /// <summary>
+    /// Whether a process is provably gone. Unknown counts as still running, so the doubt becomes a
+    /// gap in the census rather than an absence.
+    /// </summary>
+    private static bool HasExited(Process process)
     {
         try
         {
-            return Process.GetProcesses()
-                .Where(p =>
-                {
-                    try
-                    {
-                        return p.ProcessName.StartsWith("Ableton Live", StringComparison.OrdinalIgnoreCase);
-                    }
-                    catch
-                    {
-                        return false;
-                    }
-                })
-                .ToList();
+            return process.HasExited;
         }
         catch
         {
-            return Array.Empty<Process>();
+            return false;
         }
     }
 }

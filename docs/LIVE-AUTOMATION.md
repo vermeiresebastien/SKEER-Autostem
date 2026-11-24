@@ -276,6 +276,18 @@ can reach a Live this run did not start — and a successful save is never what 
 A process being named `Ableton Live*` establishes nothing; the marker-in-the-title test
 `LiveWindowChoice` uses answers *which of our own windows* to build on, not whose Live this is.
 
+What the census itself was able to see is now part of the same gate. `LiveProcessWindows.Census`
+returns a `LiveProcessCensus`: the Live processes it named, the pids that were in the snapshot, were
+still running and would not give up a name, and the error if `Process.GetProcesses()` threw.
+`Complete` is false unless both gaps are empty, and an incomplete census is not a sweep.
+`CloseAllAsync` throws `LiveTakeoverRefusedException` with `inaccessible-identity` before it touches
+a single session, and the app's takeover confirmation shows its own sentence
+(`LiveRunCopy.CensusRefusal`) instead of concluding that nothing is open. Both used to read the
+failure as an empty list - which is the answer that authorises launching a second Live over a set
+this program never saw. A process that has provably exited is dropped rather than counted as a gap:
+its `Process` handle is stale and naming it was never going to work. A process whose exit state
+cannot be read stays a gap, because that doubt is exactly what the gate exists for.
+
 What a refusal was *for* is kept as its own code, because four different "no" answers are four
 different fixes: `unowned-session` (a Live the user opened), `owned-by-another-run` (an earlier
 run's or another agent's Live), `unsaved-work` (ours, but its set would not go to disk),

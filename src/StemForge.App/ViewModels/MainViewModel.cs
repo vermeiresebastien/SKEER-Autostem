@@ -1078,17 +1078,29 @@ public sealed class MainViewModel : ObservableObject
     /// </summary>
     private bool ConfirmLiveTakeover()
     {
-        var open = LiveSessionTakeover.Detect();
-        if (open.Count == 0) return true;
+        var open = LiveSessionTakeover.DetectCensus();
+
+        // An empty list is only an answer when the census could read the table. Reading blindness
+        // as consent is how a run starts a second Live on top of a set it never saw.
+        if (!open.Complete)
+        {
+            var blind = LiveRunCopy.CensusRefusal(open.Gap);
+            _log.Error(blind);
+            MessageBox.Show(blind, "Skeer autoSTEM - Ableton Live could not be checked",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+            return false;
+        }
+
+        if (open.Sessions.Count == 0) return true;
 
         // Composed in Core, not here: the same sentences are what a check reads. See LiveRunCopy.
-        var text = LiveRunCopy.TakeoverConfirmation(open);
+        var text = LiveRunCopy.TakeoverConfirmation(open.Sessions);
 
         var answer = MessageBox.Show(text, "Skeer autoSTEM - Ableton Live is already open",
             MessageBoxButton.OKCancel, MessageBoxImage.Warning, MessageBoxResult.Cancel);
 
         _log.Info(answer == MessageBoxResult.OK
-            ? LiveRunCopy.TakeoverConfirmed(open.Count)
+            ? LiveRunCopy.TakeoverConfirmed(open.Sessions.Count)
             : LiveRunCopy.TakeoverDeclined());
 
         return answer == MessageBoxResult.OK;
